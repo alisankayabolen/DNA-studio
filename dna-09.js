@@ -1,1108 +1,1058 @@
 
-function showPrimeEdit(){
-  navTo('showPrimeEdit',[]);
-  if(!P){ sheetError(T('Önce bir dizi açın.')); return; }
-  var h='<h2>'+T('Prime editör')+'</h2>';
-  if(!SEL||SEL.b<=SEL.a){
-    h+='<div class="note">'+T('Dizide değiştirilecek bölgeyi seçin (tek baz da olabilir — bir bazı seçip yerine başka bir baz yazın).')+'</div>';
-    openSheet(h); return;
-  }
-  var oldS=P.seq.slice(SEL.a,SEL.b);
-  h+='<div class="kv"><span class="k">'+T('Hedef')+'</span><span class="v m">'+num(SEL.a+1)+'–'+num(SEL.b)+
-     ' · '+num(oldS.length)+' bp</span></div>';
-  h+='<div class="pcode sm">'+trunc(oldS,48)+'</div>';
-  h+='<label class="fl">'+T('Yerine gelecek dizi')+'</label>'+
-     '<input class="inp m" id="peNew" value="'+esc(PE.newSeq!==null?PE.newSeq:oldS)+
-     '" autocapitalize="characters" autocorrect="off" spellcheck="false">';
-  h+='<div class="note">'+T('Boş = delesyon, daha uzun = insersiyon. Prime editör 1–40 bp arası değişimlerde iyi çalışır.')+'</div>';
-  h+='<label class="fl">'+T('PAM / Cas varyantı')+'</label><div class="seg sm">'+
-     PEPAMS.map(function(x){
-       return '<button class="'+(PE.pam===x[0]?'on':'')+
-         '" onclick="PE.pam=\''+x[0]+'\';PE.res=null;showPrimeEdit()">'+x[1]+'</button>';
-     }).join('')+'</div>';
-  var ptier=({'NGG':1,'NGN':2,'NRN':3,'NYN':4})[PE.pam]||1;
-  if(PAMNOTE[ptier]) h+='<div class="note sm">'+esc(PAMNOTE[ptier])+'</div>';
-  h+='<button class="btn" onclick="runPeg()">'+T('pegRNA tasarla')+'</button>';
-  if(PE.res&&PE.res.pegs.length){
-    var R=PE.res;
-    h+='<div class="kv"><span class="k">'+T('Bulunan')+'</span><span class="v">'+R.pegs.length+' pegRNA</span></div>';
-    for(var i=0;i<Math.min(R.pegs.length,12);i++){
-      var pg=R.pegs[i];
-      h+='<div class="guide" onclick="showPeg('+i+')">'+
-         '<code>'+pg.spacer+'<i>'+pg.g.pam+'</i></code>'+
-         '<div class="gmeta"><b class="'+(pg.dist<=10?'good':pg.dist<=18?'warn':'bad')+'">+'+pg.dist+'</b>'+
-         '<span>'+(pg.strand>0?'→':'←')+' '+T('nick')+' '+num(pg.nick)+
-         ' · PBS '+pg.pbs.map(function(x){return x.len;}).join('/')+
-         ' · RTT '+pg.rtt.map(function(x){return x.len;}).join('/')+'</span></div></div>';
-    }
-    h+='<div class="note">'+T('Soldaki sayı, düzenlemenin nick\'ten kaç nt sonra başladığıdır (+1 en yakın). Küçük olması iyidir.')+'</div>';
-  } else if(PE.res){
-    h+='<div class="err">'+T('Bu bölge için uygun nick bulunamadı — yakınında')+' '+PE.pam+' '+T('PAM yok.')+'</div>';
-    /* bir sonraki PAM sınıfını dene ve kaç peg çıkacağını söyle */
-    var nxt=PEPAMS[PEPAMS.map(function(x){return x[0];}).indexOf(PE.pam)+1];
-    if(nxt){
-      var tryR=pegDesign(P.seq,P.circular,SEL.a+1,SEL.b,PE.newSeq||'',{pam:nxt[0]});
-      if(tryR.pegs.length)
-        h+='<button class="btn" onclick="PE.pam=\''+nxt[0]+'\';PE.res=null;runPeg()">'+
-           nxt[1]+' '+T('ile dene')+' — '+tryR.pegs.length+' pegRNA</button>';
-      else h+='<div class="note">'+nxt[1]+' '+T('ile de bulunamadı.')+'</div>';
+function genBuild(seq,a,b,chr,str,name,sp){
+  var feats=[], g=GEN.gene;
+  if(g&&g.seq_region_name===chr){
+    var gs=gLocal(g.start,a,b,str), ge=gLocal(g.end,a,b,str);
+    if(str<0){ var t=gs; gs=ge; ge=t; }
+    if(ge>=1&&gs<=seq.length)
+      feats.push({name:g.display_name||g.id, type:'gene', strand:(g.strand===str?1:-1),
+                  start:Math.max(1,gs), end:Math.min(seq.length,ge),
+                  qual:{note:'Ensembl '+g.id}});
+    var txs=g.Transcript||[], cur=txs[0];
+    for(var i=0;i<txs.length;i++) if(txs[i].id===GEN.tx) cur=txs[i];
+    if(cur&&cur.Exon){
+      var ex=cur.Exon.slice().sort(function(x,y){return x.start-y.start;});
+      if(str<0) ex.reverse();
+      for(var k=0;k<ex.length;k++){
+        var es=gLocal(ex[k].start,a,b,str), ee=gLocal(ex[k].end,a,b,str);
+        if(str<0){ var t2=es; es=ee; ee=t2; }
+        if(ee<1||es>seq.length) continue;
+        feats.push({name:T('ekzon')+' '+(k+1), type:'exon', strand:1,
+                    start:Math.max(1,es), end:Math.min(seq.length,ee),
+                    qual:{note:ex[k].id}});
+      }
     }
   }
-  openSheet(h);
-}
-var PEPAMS=[['NGG','SpCas9 · NGG'],['NGN','SpG · NGN'],['NRN','SpRY · NRN'],['NYN','SpRY · NYN']];
-function runPeg(){
-  var el=document.getElementById('peNew');
-  var nv=(el?el.value:(PE.newSeq||'')).toUpperCase().replace(/[^ACGT]/g,'');
-  PE.newSeq=nv;
-  PE.res=pegDesign(P.seq,P.circular,SEL.a+1,SEL.b,nv,{pam:PE.pam||'NGG'});
-  showPrimeEdit();
-}
-function showPeg(i){
-  navTo('showPeg',[i]);
-  var pg=PE.res.pegs[i]; if(!pg) return;
-  var h='<h2>pegRNA</h2>';
-  h+='<div class="kv"><span class="k">'+T('Spacer')+'</span><span class="v m">'+pg.spacer+'</span></div>';
-  h+='<div class="kv"><span class="k">'+T('Nick / iplik')+'</span><span class="v m">'+num(pg.nick)+' · '+
-     (pg.strand>0?'+':'−')+'</span></div>';
-  h+='<div class="kv"><span class="k">'+T('Edit uzaklığı')+'</span><span class="v">+'+pg.dist+' nt</span></div>';
-  h+='<h3 class="sub">PBS</h3>';
-  for(var p=0;p<pg.pbs.length;p++){
-    var x=pg.pbs[p];
-    h+='<div class="frag"><b>'+x.len+' nt</b><span>Tm '+(x.tm?x.tm.toFixed(1):'—')+' °C · GC '+
-       x.gc.toFixed(0)+'%</span><em class="m">'+x.seq+'</em></div>';
-  }
-  h+='<div class="note">'+T('PBS–hedef Tm\'inin 37 °C civarı olması önerilir; GC zenginse kısa (8–11 nt) deneyin.')+'</div>';
-  h+='<h3 class="sub">'+T('RT şablonu')+'</h3>';
-  for(var r=0;r<pg.rtt.length;r++){
-    var y=pg.rtt[r];
-    h+='<div class="frag"><b>'+y.len+' nt</b><span>'+T('3′ homoloji')+' '+y.hom+' nt'+
-       (y.badG?' · <b class="warn">'+T('5′ ucu C')+'</b>':'')+'</span><em class="m">'+y.seq+'</em></div>';
-  }
-  h+='<div class="note">'+T('RTT\'nin 5′ ucu C olursa son sentezlenen baz G olur ve verim düşer; mümkünse bir nt uzatıp kaçının.')+'</div>';
-  h+='<h3 class="sub">'+T('Tam pegRNA')+'</h3>';
-  var pb=pg.pbs[Math.min(1,pg.pbs.length-1)], rt=pg.rtt[Math.min(1,pg.rtt.length-1)];
-  var full=pg.spacer+PEG_SCAF+rt.seq+pb.seq;
-  h+='<div class="pcode sm">'+pg.spacer+'<span style="color:#7d8894">'+PEG_SCAF+'</span>'+
-     '<span style="color:#5fcf8a">'+rt.seq+'</span><span style="color:#e0a96d">'+pb.seq+'</span></div>';
-  h+='<div class="note">'+T('spacer')+' + <span style="color:#7d8894">'+T('iskele')+'</span> + '+
-     '<span style="color:#5fcf8a">RTT '+rt.len+'</span> + <span style="color:#e0a96d">PBS '+pb.len+
-     '</span> · '+T('toplam')+' '+full.length+' nt</div>';
-  h+='<button class="btn sec" onclick="copy(\''+full+'\',this,T(\'Kopyalandı ✓\'))">'+T('pegRNA\'yı kopyala')+'</button>';
-  h+=oligoRow('F','CACCG'+(pg.spacer[0]==='G'?pg.spacer.slice(1):pg.spacer),T('spacer oligosu'));
-  h+=oligoRow('R','AAAC'+rc(pg.spacer[0]==='G'?pg.spacer.slice(1):pg.spacer)+'C',T('yapışkan uç'));
-  h+='<div class="note">'+T('Bu iki oligo yalnızca spacer\'ı klonlar; RTT+PBS uzantısı ayrıca sentezlenmeli (ya da tam pegRNA bir gBlock/oligo olarak sipariş edilmeli).')+'</div>';
-
-  h+='<h3 class="sub">PE3 '+T('nicking rehberi')+'</h3>';
-  var pe3=pe3Guides(P.seq,P.circular,pg.nick,pg.strand,PE.res.edited,SEL.a+1,SEL.b,PE.newSeq.length,PE.pam);
-  var pe3b=pe3bGuides(PE.res.edited,pg.nick,pg.strand,P.seq,PE.pam);
-  var all=pe3b.concat(pe3).slice(0,6);
-  if(!all.length) h+='<div class="note">'+T('40–90 nt uzaklıkta karşı iplikte PAM bulunamadı.')+'</div>';
-  for(var k=0;k<all.length;k++){
-    var n=all[k];
-    h+='<div class="frag"><b>'+(n.pe3b?'PE3b':'PE3')+'</b>'+
-       '<span>'+T('nick')+' '+num(n.nick)+' · '+n.dist+' nt '+T('uzakta')+'</span>'+
-       '<em class="m">'+n.g.proto+'</em></div>';
-  }
-  h+='<div class="note">'+T('PE3\'te ikinci nick 40–90 nt uzakta önerilir. PE3b, spacer\'ı yalnızca düzenlenmiş allelde eşleşen rehberdir: ilk iplik düzeltilene kadar kesmediği için nick\'e yakın olması sorun değildir ve indel oranı daha düşüktür.')+'</div>';
-  openSheet(h);
+  var nm=(name||('chr'+chr+':'+a+'-'+b));
+  load({name:nm, seq:seq, circular:false, features:feats, noAuto:feats.length>0,
+        source:'Ensembl '+sp[2]+' · chr'+chr+':'+num(a)+'-'+num(b)+(str<0?' ('+T('eksi iplik')+')':''),
+        genome:{sp:sp[0], ens:sp[4], asm:sp[2], ucsc:sp[3], chr:chr, start:a, end:b, strand:str}});
 }
 
-/* ===================== Protein özellikleri (ProtParam benzeri) ===================== */
-var AAMW={G:57.0519,A:71.0788,S:87.0782,P:97.1167,V:99.1326,T:101.1051,C:103.1388,
-  L:113.1594,I:113.1594,N:114.1038,D:115.0886,Q:128.1307,K:128.1741,E:129.1155,
-  M:131.1926,H:137.1411,F:147.1766,R:156.1875,Y:163.1760,W:186.2132};
-var KD={A:1.8,R:-4.5,N:-3.5,D:-3.5,C:2.5,Q:-3.5,E:-3.5,G:-0.4,H:-3.2,I:4.5,
-  L:3.8,K:-3.9,M:1.9,F:2.8,P:-1.6,S:-0.8,T:-0.7,W:-0.9,Y:-1.3,V:4.2};
-/* EMBOSS iep pK seti */
-var PKN=8.6, PKC=3.6, PKS={C:8.5,D:3.9,E:4.1,H:6.5,K:10.8,R:12.5,Y:10.1};
-function aaCount(p){ var c={},i; for(i=0;i<p.length;i++){var a=p[i]; if(AAMW[a])c[a]=(c[a]||0)+1;} return c; }
-function protMW(p){ var c=aaCount(p),m=18.01524,k; for(k in c)m+=AAMW[k]*c[k]; return m; }
-function netCharge(c,n,ph){
-  var q=1/(1+Math.pow(10,ph-PKN)) - 1/(1+Math.pow(10,PKC-ph)), k;
-  for(k in PKS){ var cnt=c[k]||0; if(!cnt) continue;
-    if(k==='K'||k==='R'||k==='H') q+=cnt/(1+Math.pow(10,ph-PKS[k]));
-    else q-=cnt/(1+Math.pow(10,PKS[k]-ph)); }
-  return q;
+/* ===================== Tezgâh hesaplayıcıları =====================
+   Nükleik asit kütleleri IDT'nin kullandığı baz kütleleriyle; dizi verilirse
+   tam bileşimden, verilmezse ortalamadan hesaplanır.                         */
+var CALC={tab:'conc', kind:'ds', vessel:'6', rotor:8.4};
+var CALCTABS=[['conc','ng ↔ pmol'],['lig','ligasyon'],['dil','seyreltme'],
+              ['mol','molarite'],['cells','hücre'],['spin','g ↔ rpm'],['abx','antibiyotik']];
+var VESSELS=[['96','96 kuyu',0.32],['48','48 kuyu',0.95],['24','24 kuyu',1.9],
+             ['12','12 kuyu',3.8],['6','6 kuyu',9.6],['p35','35 mm',8.0],
+             ['p60','60 mm',21],['p100','100 mm',56.7],['p150','150 mm',152],
+             ['t25','T25',25],['t75','T75',75],['t175','T175',175]];
+/* ad, stok mg/mL, çözücü, bakteri µg/mL, memeli µg/mL (seçim) */
+var ABX=[['Ampisilin',100,'su',100,0],['Karbenisilin',50,'su',50,0],
+         ['Kanamisin',50,'su',50,0],['Kloramfenikol',25,'etanol',25,0],
+         ['Tetrasiklin',10,'70% etanol',10,0],['Spektinomisin',50,'su',50,0],
+         ['Gentamisin',10,'su',10,0],['Streptomisin',50,'su',50,0],
+         ['Puromisin',10,'su',0,2],['Blastisidin',10,'su',0,8],
+         ['Higromisin B',50,'su',0,200],['G418 (neomisin)',50,'su',0,600],
+         ['Zeosin',100,'su',0,200]];
+function dsMW(bp){ return bp*617.96+36.04; }
+function ssMW(s){
+  if(!s) return 0;
+  var w={A:313.21,T:304.2,C:289.18,G:329.21}, t=0;
+  for(var i=0;i<s.length;i++) t+=w[s[i]]||308.9;
+  return t-61.96;
 }
-function protPI(p){
-  var c=aaCount(p), lo=0, hi=14, mid, i;
-  for(i=0;i<80;i++){ mid=(lo+hi)/2; if(netCharge(c,p.length,mid)>0) lo=mid; else hi=mid; }
-  return mid;
+function rnaMW(s){
+  if(!s) return 0;
+  var w={A:329.21,U:306.17,T:306.17,C:305.18,G:345.21}, t=0;
+  for(var i=0;i<s.length;i++) t+=w[s[i]]||321.5;
+  return t-61.96;
 }
-function protProps(p){
-  p=String(p).toUpperCase().replace(/\*.*$/,'').replace(/[^A-Z]/g,'');
-  var c=aaCount(p), n=p.length;
-  var mw=protMW(p), pi=protPI(p);
-  var nW=c.W||0, nY=c.Y||0, nC=c.C||0;
-  var eOx=nW*5500+nY*1490+Math.floor(nC/2)*125, eRed=nW*5500+nY*1490;
-  var g=0,k; for(k in c) g+=KD[k]*c[k];
-  var mol=function(a){return 100*(c[a]||0)/n;};
-  var ai=mol('A')+2.9*mol('V')+3.9*(mol('I')+mol('L'));
-  return {seq:p,n:n,mw:mw,pi:pi,eOx:eOx,eRed:eRed,
-          a280Ox:mw?eOx/mw:0, a280Red:mw?eRed/mw:0,
-          q7:netCharge(c,n,7), gravy:n?g/n:0, ai:ai, comp:c, nW:nW,nY:nY,nC:nC};
+/* seçili bölge ya da açık plazmit, hangisi varsa */
+function calcSeed(){
+  if(SEL&&P&&SEL.b>SEL.a) return {len:SEL.b-SEL.a, seq:P.seq.slice(SEL.a,SEL.b), src:T('seçili bölge')};
+  if(P) return {len:P.len, seq:null, src:P.name};
+  return {len:1000, seq:null, src:null};
 }
-function orfProtein(){
-  /* seçim varsa ondan, yoksa en uzun CDS'ten */
-  if(SEL&&SEL.b-SEL.a>=30){
-    var s=P.seq.slice(SEL.a,SEL.b);
-    return {name:T('seçili bölge'),prot:translate(s).replace(/\*.*$/,''),nt:s.length};
-  }
-  var best=null;
-  (P.features||[]).forEach(function(f){
-    if(f.type!=='CDS'&&f.type!=='gene') return;
-    var L=(f.end-f.start+1);
-    if(!best||L>best.nt){
-      var sq=P.seq.slice(f.start-1,f.end);
-      if(f.strand===-1) sq=rc(sq);
-      best={name:f.name,prot:translate(sq).replace(/\*.*$/,''),nt:L};
+/* son klonlamadan insert uzunluğu */
+function lastInsertLen(){
+  if(CL&&CL.insSeq) return CL.insSeq.replace(/[^ACGTacgt]/g,'').length;
+  return 0;
+}
+function showCalc(t){
+  navTo('showCalc',[t]);
+  if(t) CALC.tab=t;
+  var h='<h2>'+T('Hesaplayıcılar')+'</h2>';
+  h+='<div class="chips scrollx">'+CALCTABS.map(function(x){
+      return '<button class="chip'+(CALC.tab===x[0]?' on':'')+
+        '" onclick="showCalc(\''+x[0]+'\')">'+T(x[1])+'</button>';}).join('')+'</div>';
+  var sd=calcSeed();
+  if(CALC.tab==='conc'){
+    h+='<div class="seg sm">'+[['ds',T('çift iplik')],['ss',T('oligo (ssDNA)')],['rna','RNA']]
+       .map(function(x){return '<button class="'+(CALC.kind===x[0]?'on':'')+
+         '" onclick="CALC.kind=\''+x[0]+'\';showCalc()">'+x[1]+'</button>';}).join('')+'</div>';
+    if(CALC.kind==='ds'){
+      h+='<div class="note">'+T('Ortalama 617,96 Da/bp (serbest asit), uçlar için +36 Da. NEB gibi hesaplayıcılar sodyum tuzu için 650 Da/bp alır; sonuçlar ~%5 ayrışır.')+'</div>';
+      h+='<label class="fl">'+T('Uzunluk (bp)')+(sd.src?' · '+esc(trunc(sd.src,22)):'')+'</label>'+
+         '<input class="inp" id="cbp" type="number" value="'+sd.len+'" oninput="calcConc()">';
+    } else {
+      h+='<div class="note">'+T('Diziyi yapıştırırsanız tam bileşimden hesaplanır; boş bırakırsanız ortalama baz kütlesi kullanılır.')+'</div>';
+      h+='<label class="fl">'+T('Dizi (isteğe bağlı)')+'</label>'+
+         '<input class="inp m" id="cseq" value="'+esc(sd.seq&&sd.len<=120?sd.seq:'')+
+         '" autocapitalize="characters" autocorrect="off" spellcheck="false" oninput="calcConc()">';
+      h+='<label class="fl">'+T('Uzunluk (nt)')+'</label><input class="inp" id="cbp" type="number" value="'+
+         (sd.seq&&sd.len<=120?sd.len:20)+'" oninput="calcConc()">';
     }
-  });
-  return best;
-}
-function showProtProps(){
-  navTo('showProtProps',[]);
-  if(!P){ sheetError(T('Önce bir dizi açın.')); return; }
-  var src=orfProtein();
-  if(!src||src.prot.length<5){ sheetError(T('CDS bulunamadı — bir CDS seçin ya da dizide bir bölge işaretleyin.')); return; }
-  var x=protProps(src.prot);
-  var h='<h2>'+T('Protein özellikleri')+'</h2>';
-  h+='<div class="kv"><span class="k">'+T('Kaynak')+'</span><span class="v">'+esc(src.name)+
-     ' · '+num(x.n)+' aa</span></div>';
-  h+='<div class="kv"><span class="k">'+T('Moleküler ağırlık')+'</span><span class="v">'+
-     (x.mw/1000).toFixed(2)+' kDa</span></div>';
-  h+='<div class="kv"><span class="k">'+T('Teorik pI')+'</span><span class="v">'+x.pi.toFixed(2)+'</span></div>';
-  h+='<div class="kv"><span class="k">'+T('pH 7\'de net yük')+'</span><span class="v">'+
-     (x.q7>0?'+':'')+x.q7.toFixed(1)+'</span></div>';
-  h+='<h3 class="sub">'+T('Ekstinksiyon katsayısı (280 nm)')+'</h3>';
-  h+='<div class="frag"><b>'+num(x.eOx)+'</b><span>M⁻¹cm⁻¹ · '+T('tüm Cys sistin ise')+
-     '</span><em>A<sub>280</sub> 0,1 % (1 mg/mL) = '+x.a280Ox.toFixed(3)+'</em></div>';
-  h+='<div class="frag"><b>'+num(x.eRed)+'</b><span>M⁻¹cm⁻¹ · '+T('tüm Cys indirgenmiş')+
-     '</span><em>A<sub>280</sub> 0,1 % (1 mg/mL) = '+x.a280Red.toFixed(3)+'</em></div>';
-  h+='<div class="note">'+T('Pace ve ark. 1995: ε = Trp×5500 + Tyr×1490 + sistin×125.')+' '+
-     (x.nW?'':'<b class="warn">'+T('Trp yok — 280 nm tahmini daha az güvenilir.')+'</b>')+'</div>';
-  h+='<h3 class="sub">'+T('Hidrofobisite')+'</h3>';
-  h+='<div class="kv"><span class="k">GRAVY</span><span class="v">'+x.gravy.toFixed(3)+
-     ' <span style="color:var(--fg3)">('+(x.gravy<0?T('hidrofilik'):T('hidrofobik'))+')</span></span></div>';
-  h+='<div class="kv"><span class="k">'+T('Alifatik indeks')+'</span><span class="v">'+x.ai.toFixed(1)+'</span></div>';
-  h+='<h3 class="sub">'+T('Aminoasit bileşimi')+'</h3><div class="aagrid">';
-  Object.keys(AAMW).sort().forEach(function(a){
-    var k=x.comp[a]||0, pc=100*k/x.n;
-    h+='<div class="aab" style="cursor:default">'+a+'<span>'+k+' · '+pc.toFixed(1)+'%</span></div>';
-  });
-  h+='</div>';
-  h+='<div class="kv"><span class="k">Cys / Trp / Tyr</span><span class="v">'+x.nC+' / '+x.nW+' / '+x.nY+'</span></div>';
-  h+='<button class="btn sec" onclick="copy(\''+x.seq+'\',this,T(\'Kopyalandı ✓\'))">'+T('Protein dizisini kopyala')+'</button>';
-  h+='<div class="note">'+T('pI, EMBOSS pK setiyle Henderson–Hasselbalch\'tan hesaplanır; SnapGene Grimsley 2009 setini kullandığı için 0,1–0,3 birim fark görebilirsiniz.')+'</div>';
+    h+='<div class="row2"><div><label class="fl">'+T('Kütle (ng)')+'</label>'+
+       '<input class="inp" id="cng" type="number" value="100" oninput="calcConc()"></div>'+
+       '<div><label class="fl">'+T('Hacim (µL)')+'</label>'+
+       '<input class="inp" id="cul" type="number" value="20" oninput="calcConc()"></div></div>';
+    h+='<div id="cout" class="calcout"></div>';
+  } else if(CALC.tab==='lig'){
+    var il=lastInsertLen();
+    h+='<div class="note">'+T('Vektör:insert molar oranından gereken insert kütlesi.')+
+       (il?' <b>'+T('İnsert uzunluğu son klonlamadan alındı.')+'</b>':'')+'</div>';
+    h+='<div class="row2"><div><label class="fl">'+T('Vektör (bp)')+'</label>'+
+       '<input class="inp" id="lvb" type="number" value="'+(P?P.len:5000)+'" oninput="calcLig()"></div>'+
+       '<div><label class="fl">'+T('Vektör (ng)')+'</label><input class="inp" id="lvn" type="number" value="50" oninput="calcLig()"></div></div>';
+    h+='<div class="row2"><div><label class="fl">'+T('İnsert (bp)')+'</label>'+
+       '<input class="inp" id="lib" type="number" value="'+(il||1000)+'" oninput="calcLig()"></div>'+
+       '<div><label class="fl">'+T('Oran (insert:vektör)')+'</label>'+
+       '<input class="inp" id="lr" type="number" step="0.5" value="3" oninput="calcLig()"></div></div>';
+    h+='<div class="chips">'+[1,2,3,5,7].map(function(r){
+        return '<button class="chip" onclick="document.getElementById(\'lr\').value='+r+';calcLig()">'+
+               r+':1</button>';}).join('')+'</div>';
+    h+='<div id="lout" class="calcout"></div>';
+  } else if(CALC.tab==='dil'){
+    h+='<div class="note">C₁V₁ = C₂V₂ — '+T('birimler kendi aralarında tutarlı olsun.')+'</div>';
+    h+='<div class="row2"><div><label class="fl">C₁ ('+T('stok')+')</label><input class="inp" id="d1" type="number" value="100" oninput="calcDil()"></div>'+
+       '<div><label class="fl">C₂ ('+T('hedef')+')</label><input class="inp" id="d2" type="number" value="10" oninput="calcDil()"></div></div>';
+    h+='<div class="row2"><div><label class="fl">V₂ ('+T('son hacim')+')</label><input class="inp" id="d3" type="number" value="50" oninput="calcDil()"></div>'+
+       '<div><label class="fl">'+T('Seri adım sayısı')+'</label><input class="inp" id="d4" type="number" value="0" oninput="calcDil()"></div></div>';
+    h+='<div id="dout" class="calcout"></div>';
+  } else if(CALC.tab==='mol'){
+    h+='<div class="note">'+T('Herhangi bir reaktif için molarite ↔ kütle. MA = molekül ağırlığı (g/mol).')+'</div>';
+    h+='<div class="row2"><div><label class="fl">'+T('MA (g/mol)')+'</label>'+
+       '<input class="inp" id="mw" type="number" value="58.44" oninput="calcMol()"></div>'+
+       '<div><label class="fl">'+T('Hacim (mL)')+'</label><input class="inp" id="mv" type="number" value="100" oninput="calcMol()"></div></div>';
+    h+='<div class="row2"><div><label class="fl">'+T('Derişim')+'</label>'+
+       '<input class="inp" id="mc" type="number" value="1" oninput="calcMol()"></div>'+
+       '<div><label class="fl">'+T('Birim')+'</label><select class="inp" id="mu" onchange="calcMol()">'+
+       '<option value="1">M</option><option value="0.001">mM</option>'+
+       '<option value="0.000001">µM</option></select></div></div>';
+    h+='<div class="chips">'+[['NaCl',58.44],['Tris',121.14],['EDTA·2Na·2H₂O',372.24],
+        ['HEPES',238.3],['MgCl₂·6H₂O',203.3],['KCl',74.55],['Glisin',75.07],
+        ['DTT',154.25],['SDS',288.37],['Sükroz',342.3]].map(function(x){
+        return '<button class="chip" onclick="document.getElementById(\'mw\').value='+x[1]+
+               ';calcMol()">'+x[0]+'</button>';}).join('')+'</div>';
+    h+='<div id="mout" class="calcout"></div>';
+  } else if(CALC.tab==='cells'){
+    h+='<h3 class="sub">'+T('Memeli hücre ekimi')+'</h3>';
+    h+='<label class="fl">'+T('Kap')+'</label><select class="inp" id="vsl" onchange="calcCells()">'+
+       VESSELS.map(function(v){return '<option value="'+v[2]+'"'+(CALC.vessel===v[0]?' selected':'')+
+         '>'+T(v[1])+' — '+v[2]+' cm²</option>';}).join('')+'</select>';
+    h+='<div class="row2"><div><label class="fl">'+T('Kuyu sayısı')+'</label>'+
+       '<input class="inp" id="vn" type="number" value="6" oninput="calcCells()"></div>'+
+       '<div><label class="fl">'+T('Yoğunluk (hücre/cm²)')+'</label>'+
+       '<input class="inp" id="vd" type="number" value="25000" oninput="calcCells()"></div></div>';
+    h+='<label class="fl">'+T('Süspansiyon (hücre/mL — hemositometreden)')+'</label>'+
+       '<input class="inp" id="vs" type="number" value="500000" oninput="calcCells()">';
+    h+='<div id="vout" class="calcout"></div>';
+    h+='<h3 class="sub">'+T('Bakteri kültürü')+'</h3>';
+    h+='<div class="row2"><div><label class="fl">OD₆₀₀</label>'+
+       '<input class="inp" id="od" type="number" step="0.05" value="0.5" oninput="calcCells()"></div>'+
+       '<div><label class="fl">'+T('Hacim (mL)')+'</label>'+
+       '<input class="inp" id="odv" type="number" value="5" oninput="calcCells()"></div></div>';
+    h+='<div id="odout" class="calcout"></div>';
+  } else if(CALC.tab==='spin'){
+    h+='<div class="note">RCF = 1,118 × 10⁻⁵ × r(cm) × rpm²</div>';
+    h+='<label class="fl">'+T('Rotor yarıçapı (cm)')+'</label>'+
+       '<input class="inp" id="rr" type="number" step="0.1" value="'+CALC.rotor+'" oninput="calcSpin()">';
+    h+='<div class="chips">'+[['Eppendorf 5424 (FA-45-24-11)',8.4],['Eppendorf 5418',8.0],
+        ['5810R · A-4-81 (plaka)',18.7],['5810R · F-34-6-38',15.3],[''+T('mikrosantrifüj, tipik'),8.5]]
+        .map(function(x){return '<button class="chip" onclick="document.getElementById(\'rr\').value='+
+        x[1]+';calcSpin()">'+esc(x[0])+'</button>';}).join('')+'</div>';
+    h+='<div class="row2"><div><label class="fl">rpm</label>'+
+       '<input class="inp" id="srpm" type="number" value="13000" oninput="calcSpin(1)"></div>'+
+       '<div><label class="fl">× g (RCF)</label>'+
+       '<input class="inp" id="srcf" type="number" value="" oninput="calcSpin(2)"></div></div>';
+    h+='<div id="sout" class="calcout"></div>';
+    h+='<div class="note sm">'+T('Cihaz etiketlerindeki yarıçap genelde r-max; r-av kullanırsanız sonuç daha düşük çıkar. Hangisi olduğunu rotorun el kitabından doğrulayın.')+'</div>';
+  } else if(CALC.tab==='abx'){
+    h+='<div class="note">'+T('Besiyerine eklenecek stok hacmi. Stok derişimleri yaygın kullanılan değerlerdir, kendi stoğunuzu girin.')+'</div>';
+    h+='<label class="fl">'+T('Besiyeri hacmi (mL)')+'</label>'+
+       '<input class="inp" id="amv" type="number" value="50" oninput="calcAbx()">';
+    h+='<div id="aout" class="calcout"></div>';
+  }
   openSheet(h);
+  if(CALC.tab==='conc') calcConc(); else if(CALC.tab==='lig') calcLig();
+  else if(CALC.tab==='dil') calcDil(); else if(CALC.tab==='mol') calcMol();
+  else if(CALC.tab==='cells') calcCells(); else if(CALC.tab==='spin') calcSpin(1);
+  else if(CALC.tab==='abx') calcAbx();
+}
+function gv(id){ var e=document.getElementById(id); return e?parseFloat(e.value)||0:0; }
+function kvr(k,v,b){ return '<div class="kv"><span class="k">'+k+'</span><span class="v">'+
+  (b?'<b>'+v+'</b>':v)+'</span></div>'; }
+function calcConc(){
+  var o=document.getElementById('cout'); if(!o)return;
+  var ng=gv('cng'), ul=gv('cul'), mw=0, n=gv('cbp'), lbl='bp';
+  if(CALC.kind==='ds'){ mw=dsMW(n); }
+  else {
+    lbl='nt';
+    var e=document.getElementById('cseq');
+    var s=e?String(e.value).toUpperCase().replace(/[^ACGTU]/g,''):'';
+    if(s){ n=s.length; var ib=document.getElementById('cbp'); if(ib&&+ib.value!==n) ib.value=n; }
+    mw=s?(CALC.kind==='rna'?rnaMW(s):ssMW(s))
+        :(CALC.kind==='rna'?n*321.5-61.96:n*308.9-61.96);
+  }
+  if(!n||!ng||!mw){ o.innerHTML=''; return; }
+  var pmol=(ng*1e-9)/mw*1e12;
+  var h=kvr(T('Madde miktarı'),pmol.toFixed(3)+' pmol',1);
+  h+=kvr(T('Molekül ağırlığı'),(mw>1e5?(mw/1e6).toFixed(3)+' MDa':Math.round(mw)+' Da')+
+       ' · '+num(n)+' '+lbl);
+  h+=kvr(T('Kopya sayısı'),(pmol*6.022e11).toExponential(2));
+  if(ul){
+    h+=kvr(T('Derişim'),(pmol/ul*1000).toFixed(1)+' nM · '+(ng/ul).toFixed(1)+' ng/µL',1);
+    h+=kvr(T('1 µM için'),(mw*ul*1e-3).toFixed(0)+' ng '+T('gerekir'));
+  }
+  o.innerHTML=h;
+}
+function calcLig(){
+  var vb=gv('lvb'), vn=gv('lvn'), ib=gv('lib'), r=gv('lr');
+  var o=document.getElementById('lout'); if(!o)return;
+  if(!vb||!vn||!ib){ o.innerHTML=''; return; }
+  var need=vn*(ib/vb)*r;
+  var vpmol=(vn*1e-9)/dsMW(vb)*1e12, ipmol=vpmol*r;
+  o.innerHTML=kvr(T('Gereken insert'),need.toFixed(1)+' ng',1)+
+    kvr(T('Molar miktar'),vpmol.toFixed(3)+' pmol '+T('vektör')+' · '+ipmol.toFixed(3)+' pmol '+T('insert'))+
+    '<div class="note">'+T('20 µL reaksiyonda tipik olarak 50–100 ng vektör kullanılır; 3:1 oran yapışkan uçlar için iyi bir başlangıçtır.')+'</div>';
+}
+function calcDil(){
+  var c1=gv('d1'), c2=gv('d2'), v2=gv('d3'), ns=Math.round(gv('d4'));
+  var o=document.getElementById('dout'); if(!o)return;
+  if(!c1||!c2||!v2||c2>c1){ o.innerHTML='<div class="note">'+T('C₂, C₁\'den küçük olmalı.')+'</div>'; return; }
+  var v1=c2*v2/c1;
+  var h=kvr(T('Stoktan al'),v1.toFixed(2),1)+kvr(T('Üzerine ekle'),(v2-v1).toFixed(2))+
+        kvr(T('Seyreltme katı'),'1:'+(c1/c2).toFixed(1));
+  if(ns>0){
+    var f=c1/c2, step=v2/f;
+    h+='<div class="note">'+T('Her adımda')+' <b>'+step.toFixed(2)+'</b> '+T('önceki tüpten')+
+       ', <b>'+(v2-step).toFixed(2)+'</b> '+T('seyreltici')+' — '+T('her tüp 1:')+f.toFixed(1)+'</div>';
+    var rows='', c=c1;
+    for(var i=0;i<=ns&&i<12;i++){ rows+=kvr(T('Tüp')+' '+i,(i?c.toPrecision(3):c1.toPrecision(3))); c=c/f; }
+    h+=rows;
+  }
+  o.innerHTML=h;
+}
+function calcMol(){
+  var mw=gv('mw'), v=gv('mv'), c=gv('mc');
+  var ue=document.getElementById('mu'), u=ue?parseFloat(ue.value):1;
+  var o=document.getElementById('mout'); if(!o)return;
+  if(!mw||!v||!c){ o.innerHTML=''; return; }
+  var g=mw*c*u*(v/1000);
+  var gs=g<0.1?(g*1000).toFixed(1)+' mg'
+               :String(+g.toFixed(4)).replace('.',LANG==='en'?'.':',')+' g';
+  o.innerHTML=kvr(T('Tartılacak'),gs,1)+
+    kvr('% w/v',(g/(v/1000)/10).toFixed(3)+' %')+
+    kvr(T('Toplam madde'),(c*u*v/1000*1000).toPrecision(4)+' mmol');
+}
+function calcCells(){
+  var a=gv('vsl'), n=gv('vn'), d=gv('vd'), s=gv('vs');
+  var o=document.getElementById('vout');
+  if(o&&a&&n&&d){
+    var per=a*d, tot=per*n*1.1;
+    var h=kvr(T('Kuyu başına'),num(Math.round(per))+' '+T('hücre'),1)+
+          kvr(T('Toplam (%10 fazlasıyla)'),num(Math.round(tot))+' '+T('hücre'));
+    if(s) h+=kvr(T('Süspansiyondan al'),(tot/s*1000).toFixed(0)+' µL',1);
+    o.innerHTML=h;
+  } else if(o) o.innerHTML='';
+  var od=gv('od'), odv=gv('odv'), o2=document.getElementById('odout');
+  if(o2&&od){
+    var cm=od*8e8;
+    o2.innerHTML=kvr(T('Yaklaşık yoğunluk'),cm.toExponential(2)+' '+T('hücre/mL'),1)+
+      (odv?kvr(T('Kültürdeki toplam'),(cm*odv).toExponential(2)+' '+T('hücre')):'')+
+      '<div class="note sm">'+T('OD₆₀₀ 1,0 ≈ 8×10⁸ E. coli/mL kabulüyle. Suş, cihaz ve küvet yoluna göre değişir ve ancak OD 0,6–0,8\'e kadar doğrusaldır — kendi cihazınızla bir kere kalibre edin.')+'</div>';
+  } else if(o2) o2.innerHTML='';
+}
+function calcSpin(from){
+  var r=gv('rr'), o=document.getElementById('sout');
+  var er=document.getElementById('srpm'), ec=document.getElementById('srcf');
+  if(!r||!o||!er||!ec) return;
+  CALC.rotor=r;
+  var k=1.118e-5*r;
+  if(from===2){ var rcf=parseFloat(ec.value)||0; if(rcf) er.value=Math.round(Math.sqrt(rcf/k)); }
+  else { var rpm=parseFloat(er.value)||0; ec.value=Math.round(k*rpm*rpm); }
+  var rpm2=parseFloat(er.value)||0;
+  o.innerHTML=kvr(T('Bu rotorda'),num(Math.round(rpm2))+' rpm = '+num(Math.round(k*rpm2*rpm2))+' × g',1);
+}
+function calcAbx(){
+  var v=gv('amv'), o=document.getElementById('aout'); if(!o)return;
+  var h='';
+  for(var i=0;i<ABX.length;i++){
+    var a=ABX[i], w=a[3]||a[4], host=a[3]?T('bakteri'):T('memeli');
+    var ul=(w/1000)*v/a[1]*1000;
+    h+='<div class="frag"><b>'+(ul<1000?ul.toFixed(1)+' µL':(ul/1000).toFixed(2)+' mL')+'</b>'+
+       '<span>'+T(a[0])+' · '+w+' µg/mL · '+host+'</span>'+
+       '<em>'+T('stok')+' '+a[1]+' mg/mL · '+T(a[2])+'</em></div>';
+  }
+  o.innerHTML=h+'<div class="note sm">'+
+    T('Memeli seçim derişimleri hücre hattına göre çok değişir — her yeni hat için öldürme eğrisi çıkarın.')+'</div>';
 }
 
-/* ===================== Sessiz mutasyonla restriksiyon sitesi ===================== */
-function iupacPick(ch,want){
-  var S={A:'A',C:'C',G:'G',T:'T',R:'AG',Y:'CT',S:'GC',W:'AT',K:'GT',M:'AC',
-         B:'CGT',D:'AGT',H:'ACT',V:'ACG',N:'ACGT'}[ch]||'';
-  if(S.indexOf(want)>=0) return want;     /* değişiklik gerekmiyor */
-  return S[0]||ch;
+/* ===================== Proteinden geri çeviri ===================== */
+function showRevTranslate(){
+  navTo('showRevTranslate',[]);
+  var h='<h2>'+T('Proteinden DNA')+'</h2>';
+  h+='<div class="note">'+T('Aminoasit dizisini yapıştırın; seçtiğiniz organizma/doku tablosuna göre kodon dizisi üretilir.')+'</div>';
+  h+='<label class="fl">'+T('Protein (tek harf)')+'</label>'+
+     '<textarea id="rtBox" autocapitalize="off" autocorrect="off" spellcheck="false" '+
+     'placeholder="MVSKGEELFTGVVPILVELDGDVNGHKFSVSGEGEGDATYGKLTLKFICTTGKLPVPWPTLVTTLTYGVQCFSRYPDHMKQHDFFKSAMPEGYVQERTIFFKDDGNYKTRAEVKFEGDTLVNRIELKGIDFKEDGNILGHKLEYNYNSHNVYIMADKQKNGIKVNFKIRHNIEDGSVQLADHYQQNTPIGDGPVLLPDNHYLSTQSKLSKDPNEKRDHMVLLEFVTAAGITLGMDELYK"></textarea>';
+  h+='<label class="fl">'+T('Organizma / doku')+'</label>'+orgSelect('rtOrg',ORG);
+  h+='<label class="fl">'+T('Yöntem')+'</label><div class="seg sm">'+
+     [['max',T('en sık kodon')],['natural',T('doğal dağılım')],['auto',T('çok parametreli')]]
+     .map(function(x){return '<button class="'+(RT_MODE===x[0]?'on':'')+
+       '" onclick="RT_MODE=\''+x[0]+'\';showRevTranslate()">'+x[1]+'</button>';}).join('')+'</div>';
+  h+='<label class="fl">'+T('Ekler')+'</label>';
+  h+='<label class="chk"><input type="checkbox" id="rtStart"'+(RT_START?' checked':'')+'> '+T('başa ATG ekle')+'</label>';
+  h+='<label class="chk"><input type="checkbox" id="rtStop"'+(RT_STOP?' checked':'')+'> '+T('sona durdurma kodonu ekle')+'</label>';
+  h+='<button class="btn" onclick="runRevTranslate()">'+T('Diziyi üret')+'</button>';
+  if(RT_OUT){
+    h+='<div class="kv"><span class="k">'+T('Uzunluk')+'</span><span class="v"><b>'+num(RT_OUT.length)+' bp</b> · '+
+       num(RT_OUT.length/3)+' '+T('kodon')+'</span></div>';
+    h+='<div class="kv"><span class="k">GC / CAI</span><span class="v">'+gcPct(RT_OUT).toFixed(1)+'% · '+
+       caiOf(RT_OUT,RT_ORG).toFixed(3)+'</span></div>';
+    h+='<div class="pcode sm">'+RT_OUT+'</div>';
+    h+='<button class="btn sec" onclick="copy(RT_OUT,this,T(\'Kopyalandı ✓\'))">'+T('Diziyi kopyala')+'</button>';
+    h+='<button class="btn sec" onclick="loadRevTranslate()">'+T('Yeni dizi olarak aç')+'</button>';
+  }
+  openSheet(h);
+  var sel=document.getElementById('rtOrg');
+  if(sel) sel.addEventListener('change',function(){ RT_ORG=this.value; });
 }
-function silentSites(seq,circular,cdsStart,cdsEnd,strand,region,opts){
-  opts=opts||{};
-  var prot0, cds=seq.slice(cdsStart-1,cdsEnd);
-  prot0=translate(strand===-1?rc(cds):cds);
-  /* mevcut site sayıları */
-  var have={}, names=Object.keys(ENZ);
-  var hay=circular?seq+seq.slice(0,12):seq;
-  names.forEach(function(nm){
-    var st=ENZ[nm], n=0;
-    var re=new RegExp(iupacRe(st),'g'),m;
-    while((m=re.exec(hay))!==null){ if(m.index<seq.length)n++; re.lastIndex=m.index+1; }
-    if(st!==rc(st)){ var r2=new RegExp(iupacRe(rc(st)),'g'),m2;
-      while((m2=r2.exec(hay))!==null){ if(m2.index<seq.length)n++; r2.lastIndex=m2.index+1; } }
-    have[nm]=n;
-  });
-  var lo=region?Math.max(cdsStart,region[0]):cdsStart;
-  var hi=region?Math.min(cdsEnd,region[1]):cdsEnd;
-  var out=[];
-  names.forEach(function(nm){
-    if(have[nm]>0 && !opts.allowExisting) return;      /* yalnızca yeni ve benzersiz siteler */
-    var site=ENZ[nm], k=site.length;
-    if(k<4||k>8) return;
-    for(var p=lo;p+k-1<=hi;p++){
-      /* iki yönde de dene */
-      [site,rc(site)].forEach(function(S,dirIdx){
-        if(dirIdx===1&&site===rc(site)) return;
-        var orig=seq.slice(p-1,p-1+k), nw='', nmut=0, j;
-        for(j=0;j<k;j++){ var b=iupacPick(S[j],orig[j]); nw+=b; if(b!==orig[j])nmut++; }
-        if(nmut===0||nmut>3) return;
-        var cand=seq.slice(0,p-1)+nw+seq.slice(p-1+k);
-        var c2=cand.slice(cdsStart-1,cdsEnd);
-        if(translate(strand===-1?rc(c2):c2)!==prot0) return;
-        out.push({enz:nm,site:site,pos:p,nmut:nmut,from:orig,to:nw,
-                  strandSite:dirIdx?'−':'+',cand:cand});
-      });
-    }
-  });
-  /* benzersizliği doğrula, en az mutasyonlu olanı tut */
-  var byEnz={};
-  out.forEach(function(o){
-    var cur=byEnz[o.enz];
-    if(!cur||o.nmut<cur.nmut) byEnz[o.enz]=o;
-  });
-  var res=[];
-  Object.keys(byEnz).forEach(function(nm){
-    var o=byEnz[nm], st=ENZ[nm], n=0;
-    var h2=circular?o.cand+o.cand.slice(0,12):o.cand;
-    var re=new RegExp(iupacRe(st),'g'),m;
-    while((m=re.exec(h2))!==null){ if(m.index<o.cand.length)n++; re.lastIndex=m.index+1; }
-    if(st!==rc(st)){ var r2=new RegExp(iupacRe(rc(st)),'g'),m2;
-      while((m2=r2.exec(h2))!==null){ if(m2.index<o.cand.length)n++; r2.lastIndex=m2.index+1; } }
-    if(n===1){ o.total=n; delete o.cand; res.push(o); }
-  });
-  res.sort(function(a,b){ return a.nmut-b.nmut || a.pos-b.pos; });
-  return res;
+var RT_MODE='auto', RT_OUT=null, RT_ORG=null, RT_START=false, RT_STOP=true;
+function runRevTranslate(){
+  var aa=(document.getElementById('rtBox').value||'').toUpperCase().replace(/[^A-Z*]/g,'');
+  if(aa.length<3){ sheetError(T('En az 3 aminoasit girin.')); return; }
+  RT_ORG=document.getElementById('rtOrg').value;
+  RT_START=document.getElementById('rtStart').checked;
+  RT_STOP=document.getElementById('rtStop').checked;
+  aa=aa.replace(/\*+$/,'');
+  if(RT_START&&aa[0]!=='M') aa='M'+aa;
+  /* her aminoasit için kodon seç, sonra optimizasyon motorundan geçir */
+  var dna='';
+  for(var i=0;i<aa.length;i++){
+    var c=bestCodon(aa[i],RT_ORG);
+    if(!c){ sheetError(T('Tanınmayan aminoasit')+': '+aa[i]); return; }
+    dna+=c;
+  }
+  if(RT_MODE!=='max'){
+    try{ dna=optimizeCDS(dna,RT_ORG,RT_MODE,{}).seq; }catch(e){}
+  }
+  if(RT_STOP) dna+='TGA';
+  RT_OUT=dna;
+  showRevTranslate();
 }
-var SS={res:null,feat:-1};
-function showSilentSite(){
-  navTo('showSilentSite',[]);
-  if(!P){ sheetError(T('Önce bir dizi açın.')); return; }
-  var cds=(P.features||[]).map(function(f,i){return {f:f,i:i};})
-         .filter(function(o){return o.f.type==='CDS'||o.f.type==='gene';});
-  var h='<h2>'+T('Sessiz restriksiyon sitesi')+'</h2>';
-  h+='<div class="note">'+T('Proteini değiştirmeden yeni ve benzersiz bir kesim sitesi oluşturur — klonlama ve tarama için işaret olarak kullanılır.')+'</div>';
-  if(!cds.length){ h+='<div class="err">'+T('Dizide CDS yok.')+'</div>'; openSheet(h); return; }
-  h+='<label class="fl">'+T('Okuma çerçevesi')+'</label><div class="chips">';
-  cds.forEach(function(o){
-    h+='<button class="chip'+(SS.feat===o.i?' on':'')+'" onclick="SS.feat='+o.i+';SS.res=null;showSilentSite()">'+
-       esc(o.f.name)+'</button>';
-  });
-  h+='</div>';
-  if(SS.feat<0) SS.feat=cds[0].i;
-  var f=P.features[SS.feat];
-  var reg=(SEL&&SEL.b-SEL.a>=6)?[SEL.a+1,SEL.b]:null;
-  h+='<div class="kv"><span class="k">'+T('Aranan bölge')+'</span><span class="v m">'+
-     (reg?num(reg[0])+'–'+num(reg[1])+' ('+T('seçim')+')':num(f.start)+'–'+num(f.end))+'</span></div>';
-  h+='<button class="btn" onclick="runSilent()">'+T('Siteleri ara')+'</button>';
-  if(SS.res){
-    if(!SS.res.length) h+='<div class="err">'+T('Sessiz mutasyonla oluşturulabilen benzersiz site bulunamadı.')+'</div>';
-    else h+='<div class="kv"><span class="k">'+T('Bulunan')+'</span><span class="v">'+SS.res.length+'</span></div>';
-    SS.res.slice(0,40).forEach(function(o){
-      h+='<div class="frag"><b>'+o.enz+'</b><span>'+o.site+' · '+T('konum')+' '+num(o.pos)+
-         ' · '+o.nmut+' '+T('baz değişimi')+'</span>'+
-         '<em class="m">'+o.from+' → '+o.to+'</em></div>';
+function loadRevTranslate(){
+  if(!RT_OUT) return;
+  load({name:T('geri çevrilmiş CDS'),seq:RT_OUT,circular:false,
+        features:[{name:'CDS',type:'CDS',strand:1,start:1,end:RT_OUT.length}],
+        noAuto:true,source:T('geri çeviri')+' · '+(CUT[RT_ORG]?CUT[RT_ORG].n:'')});
+  closeSheet();
+}
+
+
+/* ===================== gRNA sekmesi =====================
+   Tasarlanan rehberler P.features içinde saklanır; böylece dizide ve
+   haritada da görünürler. Oligo üretimi uygulamanın kendi GVEC
+   omurga tablosunu ve gSpacerFix denetimlerini kullanır.                  */
+function isGuide(f){ return !!(f&&f.grna); }
+function guidesOf(){
+  var o=[],i;
+  if(!P) return o;
+  for(i=0;i<P.features.length;i++) if(isGuide(P.features[i])) o.push(P.features[i]);
+  o.sort(function(a,b){return a.start-b.start;});
+  return o;
+}
+var GORD={vec:'pX330/pX459', gfix:'prepend', f5:'', r5:'', raw:0};
+/* nihai spacer: 5′ G kuralına göre */
+function gUse(sp){
+  var fx=gSpacerFix(sp);
+  if(GORD.gfix==='none'||fx.g!=='addG') return {use:fx.sp, changed:'', fx:fx};
+  if(GORD.gfix==='replace') return {use:fx.altSwap, changed:'replace', fx:fx};
+  return {use:fx.alt, changed:'prepend', fx:fx};
+}
+/* bir rehberin sipariş oligoları */
+function guideOligos(f){
+  var u=gUse(f.grna.proto);
+  if(GORD.raw) return {F:u.use, R:rc(u.use), use:u.use, changed:u.changed, fx:u.fx, vn:T('uçsuz')};
+  var V=GVEC[GORD.vec]||GVEC['pX330/pX459'];
+  var fo=GORD.f5||V.fo, ro=GORD.r5||V.ro;
+  var head=/G$/.test(fo)?fo.slice(0,-1):fo;      /* CACCG → CACC + spacer */
+  return {F:head+u.use, R:ro+rc(u.use), use:u.use, changed:u.changed, fx:u.fx,
+          vn:V.n, enz:V.enz, note:V.note};
+}
+function renderGuides(){
+  var p=document.getElementById('p-grna');
+  if(!p) return;
+  if(!P){ p.innerHTML=emptyMsg(); return; }
+  var gs=guidesOf();
+  var h='<div class="sechead">'+gs.length+' gRNA</div>';
+  if(!gs.length){
+    h+='<div class="empty">'+T('Bu dizide kayıtlı gRNA yok.')+'<br><br>'+
+       T('Dizide bir bölge seçip aşağıdan tarayın; beğendiğiniz rehberi listeye ekleyin.')+'</div>';
+  } else {
+    h+='<div class="list">';
+    gs.forEach(function(f){
+      var o=guideOligos(f), idx=P.features.indexOf(f);
+      h+='<div class="row"><div class="swatch" style="background:'+colFor(f)+'"></div>'+
+         '<div class="main"><div class="nm">'+esc(f.name)+
+         (o.changed?' <i class="tag">5′G '+T(o.changed==='prepend'?'eklendi':'değiştirildi')+'</i>':'')+
+         '</div>'+
+         '<div class="meta m">'+esc(f.grna.proto)+' <i style="color:var(--fg3)">'+esc(f.grna.pam)+'</i></div>'+
+         '<div class="meta">'+num(f.start)+'–'+num(f.end)+' · '+T(f.strand===-1?'ters':'düz')+
+         (f.grna.enzName?' · '+esc(f.grna.enzName):'')+'</div>'+
+         '<div class="meta m">F '+esc(o.F)+'</div><div class="meta m">R '+esc(o.R)+'</div>'+
+         (function(){
+           var w=o.fx.warn.filter(function(x){ return !/G ile başlamıyor|does not begin with G/.test(x); });
+           return w.length?'<div class="meta" style="color:var(--warn)">'+esc(w[0])+'</div>':'';
+         })()+
+         '<div class="btnrow"><button class="chip" onclick="gRename('+idx+')">'+T('ad')+'</button>'+
+         '<button class="chip" onclick="copy('+JSON.stringify(o.F+'\n'+o.R).replace(/"/g,'&quot;')+
+         ',this,\''+T('kopyalandı')+'\')">'+T('kopyala')+'</button>'+
+         '<button class="chip" onclick="gDel('+idx+')">'+T('sil')+'</button></div></div>'+
+         '<div class="rt">'+(f.grna.score!=null?'<b>'+f.grna.score+'</b><br>'+T('skor'):'')+
+         (function(){
+           var o2=f.grna.off;
+           if(o2==null) return '';
+           if(typeof o2==='number') return '<br>'+T('özgüllük')+' '+o2;
+           if(o2.perfect) return '<br><i class="tag bad">'+o2.perfect+' '+T('tam eşleşme')+'</i>';
+           if(o2.n) return '<br><i class="tag warn">'+o2.n+' '+T('riskli')+'</i>';
+           return '<br><i class="tag ok">'+T('plazmitte temiz')+'</i>';
+         })()+'</div></div>';
     });
-  }
-  openSheet(h);
-}
-function runSilent(){
-  var f=P.features[SS.feat];
-  var reg=(SEL&&SEL.b-SEL.a>=6)?[SEL.a+1,SEL.b]:null;
-  SS.res=silentSites(P.seq,P.circular,f.start,f.end,f.strand,reg,{});
-  showSilentSite();
-}
-
-/* ===================== Sekanslama planı ===================== */
-function uniqueBind(seq,circular,pr){
-  var tail=pr.slice(-16), hay=circular?seq+seq.slice(0,20):seq, n=0,i=0;
-  while((i=hay.indexOf(tail,i))>=0){ if(i<seq.length)n++; i++; }
-  var rt=rc(tail); i=0;
-  while((i=hay.indexOf(rt,i))>=0){ if(i<seq.length)n++; i++; }
-  return n;
-}
-function pickSeqPrimer(seq,circular,target,strand){
-  /* hedefin ~50 nt öncesinde biten primer ara */
-  var L=seq.length, best=null;
-  for(var off=-30;off<=30;off++){
-    for(var len=18;len<=26;len++){
-      var endPos, s;
-      if(strand===1){ endPos=target+off; if(endPos-len<0||endPos>L) continue; s=seq.slice(endPos-len,endPos); }
-      else { var st=target+off; if(st<0||st+len>L) continue; s=rc(seq.slice(st,st+len)); }
-      if(!/^[ACGT]+$/.test(s)) continue;
-      var tm=tmNN(s,{}); if(tm===null) continue;
-      var gc=gcPct(s);
-      if(tm<54||tm>64||gc<35||gc>65) continue;
-      if(maxRunOf(s)>4) continue;
-      if(hairpin(s)>5||selfDimer3(s)>5) continue;
-      if(uniqueBind(seq,circular,s)!==1) continue;
-      var sc=Math.abs(tm-58)*2+Math.abs(gc-50)*0.2+Math.abs(off)*0.05+
-             (gcClampOk(s)?0:2)+hairpin(s)*0.8+selfDimer3(s)*0.8;
-      if(!best||sc<best.sc) best={seq:s,tm:tm,gc:gc,sc:sc,strand:strand,
-        pos:(strand===1?endPos-len+1:target+off+1),len:len,end3:(strand===1?endPos:target+off+len)};
-    }
-  }
-  return best;
-}
-var SQ={read:800,both:false,res:null,reg:null};
-function showSeqPlan(){
-  navTo('showSeqPlan',[]);
-  if(!P){ sheetError(T('Önce bir dizi açın.')); return; }
-  var reg=SQ.reg||((SEL&&SEL.b-SEL.a>=200)?[SEL.a+1,SEL.b]:[1,P.len]);
-  var h='<h2>'+T('Sekanslama planı')+'</h2>';
-  h+='<div class="kv"><span class="k">'+T('Kapsanacak')+'</span><span class="v m">'+
-     num(reg[0])+'–'+num(reg[1])+' · '+num(reg[1]-reg[0]+1)+' bp</span></div>';
-  h+='<label class="fl">'+T('Kullanılabilir okuma uzunluğu (nt)')+'</label>'+
-     '<input class="inp" id="sqRead" type="number" value="'+SQ.read+'" min="200" max="1200">';
-  h+='<label class="chk"><input type="checkbox" id="sqBoth"'+(SQ.both?' checked':'')+'> '+
-     T('iki iplikten de oku (doğrulama kalitesi)')+'</label>';
-  h+='<button class="btn" onclick="runSeqPlan()">'+T('Plan oluştur')+'</button>';
-  if(SQ.res){
-    var R=SQ.res;
-    h+='<div class="kv"><span class="k">'+T('Primer sayısı')+'</span><span class="v">'+R.primers.length+'</span></div>';
-    h+='<div class="kv"><span class="k">'+T('Kapsama')+'</span><span class="v">'+
-       (R.cov*100).toFixed(0)+'%'+(R.gaps.length?' · '+R.gaps.length+' '+T('boşluk'):'')+'</span></div>';
-    h+='<div class="covbar">';
-    R.bar.forEach(function(v){ h+='<i class="'+(v>1?'c2':v?'c1':'c0')+'"></i>'; });
     h+='</div>';
-    R.primers.forEach(function(p,i){
-      h+='<div class="frag"><b>'+p.name.slice(3)+'</b>'+
-         '<span>'+num(p.pos)+' · '+p.len+' nt · Tm '+p.tm.toFixed(1)+' °C · GC '+p.gc.toFixed(0)+'%</span>'+
-         '<em class="m">'+p.seq+'</em></div>';
-    });
-    if(R.gaps.length){
-      h+='<div class="note warn">'+T('Kapsanamayan aralıklar')+': '+
-         R.gaps.map(function(g){return num(g[0])+'–'+num(g[1]);}).join(', ')+'</div>';
-    }
-    h+='<button class="btn sec" onclick="copySeqPlan(this)">'+T('Primerleri kopyala (TSV)')+'</button>';
-    h+='<button class="btn sec" onclick="savePlanPrimers()">'+T('Primer sekmesine ekle')+'</button>';
+    h+=gOrderBox();
   }
-  h+='<div class="note">'+T('Her primer plazmitte tek yere bağlanacak şekilde seçilir (son 16 nt benzersiz). Okuma, primerin 3′ ucundan ~30 nt sonra başlar kabul edilir.')+'</div>';
-  openSheet(h);
+  h+='<div style="padding:0 14px 20px">';
+  h+='<button class="btn" onclick="showGuideScan()">'+T('gRNA tara')+'</button>';
+  if(gs.length) h+='<button class="btn sec" onclick="gExport()">'+T('Siparişe aktar')+'</button>';
+  h+='</div>';
+  p.innerHTML=h;
 }
-function runSeqPlan(){
-  SQ.read=Math.max(200,Math.min(1200,+document.getElementById('sqRead').value||800));
-  SQ.both=document.getElementById('sqBoth').checked;
-  var reg=(SEL&&SEL.b-SEL.a>=200)?[SEL.a+1,SEL.b]:[1,P.len];
-  SQ.reg=reg;
-  var L=P.len, step=SQ.read-80, prim=[], pos=reg[0]-40;
-  var guard=0;
-  while(pos<reg[1]&&guard++<60){
-    var p=pickSeqPrimer(P.seq,P.circular,Math.max(1,Math.min(L,pos)),1);
-    if(p){ prim.push(p); pos=p.end3+step; }
-    else pos+=60;
+function gOrderBox(){
+  var h='<div style="padding:0 14px"><div class="tailbox"><div class="th">'+T('Sipariş uçları')+'</div>';
+  h+='<select class="inp sm" onchange="gSetVec(this.value)">';
+  for(var k in GVEC) if(GVEC.hasOwnProperty(k))
+    h+='<option value="'+esc(k)+'"'+(!GORD.raw&&GORD.vec===k?' selected':'')+'>'+esc(GVEC[k].n)+'</option>';
+  h+='<option value="__raw"'+(GORD.raw?' selected':'')+'>'+T('uçsuz (yalnız spacer)')+'</option></select>';
+  if(!GORD.raw){
+    var V=GVEC[GORD.vec]||GVEC['pX330/pX459'];
+    h+='<div class="note sm">'+esc(V.note)+'</div>';
+    h+='<div class="row2"><div><label class="fl">'+T('İleri 5′')+'</label>'+
+       '<input class="inp sm" value="'+esc(GORD.f5||V.fo)+'" oninput="GORD.f5=this.value.toUpperCase();renderGuides()"></div>'+
+       '<div><label class="fl">'+T('Geri 5′')+'</label>'+
+       '<input class="inp sm" value="'+esc(GORD.r5||V.ro)+'" oninput="GORD.r5=this.value.toUpperCase();renderGuides()"></div></div>';
   }
-  if(SQ.both){
-    var rp=reg[1]+40, g2=0;
-    while(rp>reg[0]&&g2++<60){
-      var q=pickSeqPrimer(P.seq,P.circular,Math.max(1,Math.min(L,rp)),-1);
-      if(q){ prim.push(q); rp=q.pos-step; }
-      else rp-=60;
-    }
-  }
-  /* kapsama */
-  var span=reg[1]-reg[0]+1, cov=new Uint8Array(span);
-  prim.forEach(function(p){
-    var a,b;
-    if(p.strand>0){ a=p.end3+30; b=p.end3+SQ.read; }
-    else { a=p.pos-SQ.read; b=p.pos-30; }
-    for(var i=Math.max(a,reg[0]);i<=Math.min(b,reg[1]);i++) cov[i-reg[0]]=Math.min(2,cov[i-reg[0]]+1);
-  });
-  var covered=0,gaps=[],gs=-1;
-  for(var i=0;i<span;i++){
-    if(cov[i]) covered++;
-    if(!cov[i]&&gs<0) gs=i;
-    if(cov[i]&&gs>=0){ gaps.push([gs+reg[0],i-1+reg[0]]); gs=-1; }
-  }
-  if(gs>=0) gaps.push([gs+reg[0],reg[1]]);
-  var NB=60, bar=[];
-  for(var b2=0;b2<NB;b2++){
-    var a1=Math.floor(b2*span/NB), a2=Math.floor((b2+1)*span/NB), mx=0;
-    for(var j=a1;j<a2;j++) if(cov[j]>mx)mx=cov[j];
-    bar.push(mx);
-  }
-  prim.sort(function(a,b){return a.pos-b.pos;});
-  var nf=0,nr=0;
-  prim.forEach(function(p){ p.name=(p.strand>0?'seqF'+(++nf):'seqR'+(++nr)); });
-  SQ.res={primers:prim, cov:covered/span, gaps:gaps, bar:bar};
-  showSeqPlan();
+  h+='<label class="fl">'+T('5′ G (U6 başlangıcı)')+'</label>'+
+     '<div class="seg sm">'+[['prepend',T('ekle (21 nt)')],['replace',T('ilk bazı değiştir')],
+       ['none',T('dokunma')]].map(function(x){
+       return '<button class="'+(GORD.gfix===x[0]?'on':'')+'" onclick="GORD.gfix=\''+x[0]+
+         '\';renderGuides()">'+x[1]+'</button>'; }).join('')+'</div>';
+  h+='<div class="note sm">'+T('U6 promotörü transkripsiyona G ile başlar. Spacer G ile başlamıyorsa eklenen G hedefle eşleşmez; 21 nt spacer çoğu bağlamda tolere edilir, ilk bazı değiştirmek ise bir uyumsuzluk yaratır.')+'</div>';
+  return h+'</div></div>';
 }
-function copySeqPlan(btn){
-  var t='name\tsequence\tlength\tTm\tGC%\tstart\tstrand\n';
-  SQ.res.primers.forEach(function(p,i){
-    t+=p.name+'\t'+p.seq+'\t'+p.len+'\t'+p.tm.toFixed(1)+'\t'+
-       p.gc.toFixed(0)+'\t'+p.pos+'\t'+(p.strand>0?'+':'-')+'\n';
-  });
-  copy(t,btn,T('Kopyalandı ✓'));
+function gSetVec(k){
+  if(k==='__raw'){ GORD.raw=1; }
+  else { GORD.raw=0; GORD.vec=k; GORD.f5=''; GORD.r5=''; }
+  renderGuides();
 }
-function savePlanPrimers(){
-  SQ.res.primers.forEach(function(p,i){
-    addFeature(p.name,'primer_bind',p.strand,
-               p.pos-1,p.pos-1+p.len,T('sekanslama planı'));
+function gName(g,i){ return 'sg'+(i+1)+'_'+num(g.start); }
+function addGuide(g,E,name){
+  if(!P) return null;
+  var L=E.len||g.proto.length;
+  var a=g.start, b=g.start+L-1;
+  if(b>P.len&&P.circular) b=((b-1)%P.len)+1;
+  snapshot();
+  var f={name:name||gName(g,guidesOf().length), type:'misc_RNA',
+         start:a, end:b, strand:g.strand, parts:[[a,Math.max(a,b)]],
+         color:'#c678dd', origin:'grna',
+         grna:{proto:g.proto, pam:g.pam, enz:E.key||'', enzName:E.n||'',
+               score:(g.score!=null?Math.round(g.score):null),
+               off:(g.off?{spec:g.off.spec,
+                           n:g.off.risky.length,
+                           perfect:g.off.off.filter(function(h){return h.mm===0;}).length}:null)},
+         desc:(E.n||'')+' · '+g.pam};
+  P.features.push(f);
+  hist(T('gRNA eklendi'), f.name+' · '+f.grna.proto);
+  renderAll(); save();
+  return f;
+}
+function gDel(idx){
+  var f=P.features[idx]; if(!isGuide(f)) return;
+  snapshot(); P.features.splice(idx,1);
+  renderAll(); save(); renderGuides();
+}
+function gRename(idx){
+  var f=P.features[idx]; if(!isGuide(f)) return;
+  var v=prompt(T('gRNA adı'),f.name);
+  if(v==null) return;
+  snapshot(); f.name=String(v).slice(0,40)||f.name;
+  renderAll(); save(); renderGuides();
+}
+function gExport(){
+  var gs=guidesOf();
+  if(!gs.length) return;
+  var L=[],V=GORD.raw?null:(GVEC[GORD.vec]||GVEC['pX330/pX459']);
+  L.push(T('Omurga')+': '+(V?V.n+' ('+V.enz+')':T('uçsuz')));
+  L.push(T('5′ G')+': '+T({prepend:'ekle (21 nt)',replace:'ilk bazı değiştir',none:'dokunma'}[GORD.gfix]));
+  L.push('');
+  L.push('Name,Sequence,Scale,Purification');
+  gs.forEach(function(f){
+    var o=guideOligos(f);
+    L.push(f.name+'_F,'+o.F+',25nm,STD');
+    L.push(f.name+'_R,'+o.R+',25nm,STD');
   });
-  closeSheet(); setTab('prim');
+  L.push('');
+  L.push(T("Tavlama: her oligodan 1 µL (100 µM) + 1 µL 10× T4 ligasyon tamponu + 6,5 µL su + 0,5 µL T4 PNK; 37 °C 30 dk, 95 °C 5 dk, 5 °C/dk ile 25 °C'ye."));
+  dlText(L.join('\n'),(P.name||'guides').replace(/[^\w .-]/g,'_')+'_gRNA.csv');
+  hist(T('gRNA siparişi'), gs.length+' '+T('rehber'));
 }
 
-/* ===================== RNA ikincil yapısı (Turner 2004) =====================
-   Watson–Crick yığın değerleri ve AU/GU uç cezası Turner 2004'ten (Xia ve ark. 1998);
-   saç tokası ilmek başlangıçları Mathews ve ark. 2004 Tablo 6'dan.
-   GU yığınları, terminal uyumsuzluklar ve uzun ilmekler YAKLAŞIKTIR — tam Turner
-   GU ve uyumsuzluk tabloları kullanılmaz. Arayüzde bu açıkça belirtilir.          */
-var RSTACK={};
-(function(){
-  var base={AAUU:-0.93,AUAU:-1.10,UAUA:-1.33,CUAG:-2.08,CAUG:-2.11,
-            GUAC:-2.24,GAUC:-2.35,CGCG:-2.36,GGCC:-3.26,GCGC:-3.42};
-  for(var k in base){
-    RSTACK[k]=base[k];
-    var sym=k[2]+k[3]+k[0]+k[1];       /* aynı yığın, diğer yönden okunur */
-    if(RSTACK[sym]===undefined) RSTACK[sym]=base[k];
-  }
-})();
-var RHLOOP={3:5.7,4:5.6,5:5.6,6:5.4,7:5.9};
-var RBULGE={1:3.8,2:2.8,3:3.2,4:3.6,5:4.0,6:4.4,7:4.6,8:4.7,10:5.0,12:5.2,
-            14:5.4,16:5.6,18:5.7,20:5.8,25:6.1,30:6.3};
-var RILOOP={4:1.7,5:1.8,6:2.0,7:2.2,8:2.3,9:2.4,10:2.5,12:2.8,14:3.1,
-            16:3.3,18:3.5,20:3.7,25:4.1,30:4.4};
-var RGU_PEN=1.3;      /* GU içeren yığınlar için yaklaşık zayıflatma (kcal/mol) */
-var RTERMMM=-0.8;     /* ilmeği kapatan terminal uyumsuzluk — yaklaşık sabit */
-function rPair(a,b){
-  return (a==='A'&&b==='U')||(a==='U'&&b==='A')||(a==='G'&&b==='C')||
-         (a==='C'&&b==='G')||(a==='G'&&b==='U')||(a==='U'&&b==='G');
-}
-function isGU(a,b){ return (a==='G'&&b==='U')||(a==='U'&&b==='G'); }
-function rEndPen(a,b){ return (a==='G'&&b==='C')||(a==='C'&&b==='G') ? 0 : 0.45; }
-function rStack(a,b,c,d){           /* (a·d) çifti, (b·c) çifti üzerine yığılır */
-  var k=a+b+c+d, v=RSTACK[k];
-  if(v!==undefined) return v;
-  if(a==='G'&&b==='G'&&c==='U'&&d==='U') return 0.5;   /* Turner 2004: 5'GG/3'UU */
-  /* GU içeriyor: en yakın WC karşılığını zayıflat (yaklaşık) */
-  var A=a==='G'&&d==='U'?'G':a, D=d==='U'&&a==='G'?'C':d;
-  var sub=RSTACK[(isGU(a,d)?(a==='G'?'G':'A'):a)+(isGU(b,c)?(b==='G'?'G':'A'):b)+
-                 (isGU(b,c)?(b==='G'?'C':'U'):c)+(isGU(a,d)?(a==='G'?'C':'U'):d)];
-  if(sub===undefined) return 0.3;
-  return Math.min(0, sub+RGU_PEN*((isGU(a,d)?1:0)+(isGU(b,c)?1:0))/1);
-}
-function rTbl(t,n){
-  if(t[n]!==undefined) return t[n];
-  var ks=Object.keys(t).map(Number).sort(function(x,y){return x-y;});
-  if(n<ks[0]) return 99;
-  var last=ks[ks.length-1];
-  if(n>last) return t[last]+1.75*0.0019872*310.15*Math.log(n/last);
-  for(var i=0;i<ks.length-1;i++) if(n>ks[i]&&n<ks[i+1])
-    return t[ks[i]]+(t[ks[i+1]]-t[ks[i]])*(n-ks[i])/(ks[i+1]-ks[i]);
-  return 4.0;
-}
-function rHairpin(n){
-  if(RHLOOP[n]!==undefined) return RHLOOP[n];
-  if(n<3) return 99;
-  return RHLOOP[6]+1.75*0.0019872*310.15*Math.log(n/6);
-}
-function foldRNA(s,maxLoop){
-  s=String(s).toUpperCase().replace(/T/g,'U').replace(/[^ACGU]/g,'');
-  var n=s.length, ML=maxLoop||20, INF=1e9;
-  if(n<5) return {dg:0,pairs:[],seq:s};
-  var V=[],W=[],VT=[],WT=[],i,j,p,q,d;
-  for(i=0;i<n;i++){ V.push(new Float64Array(n).fill(INF)); W.push(new Float64Array(n).fill(0));
-                    VT.push(new Array(n)); WT.push(new Array(n)); }
-  for(d=4;d<n;d++) for(i=0;i+d<n;i++){
-    j=i+d;
-    if(rPair(s[i],s[j])){
-      var bestV=INF,tV=null,loop=j-i-1;
-      if(loop>=3){
-        var hv=rHairpin(loop)+rEndPen(s[i],s[j])+(loop>3?RTERMMM:0);
-        if(hv<bestV){bestV=hv;tV={t:'h'};}
-      }
-      if(rPair(s[i+1],s[j-1])&&V[i+1][j-1]<INF){
-        var sv=V[i+1][j-1]+rStack(s[i],s[i+1],s[j-1],s[j]);
-        if(sv<bestV){bestV=sv;tV={t:'s',p:i+1,q:j-1};}
-      }
-      for(p=i+1;p<j-4;p++){
-        var n1=p-i-1; if(n1>ML) break;
-        for(q=j-1;q>p+3;q--){
-          var n2=j-q-1; if(n1+n2>ML) break;
-          if(n1===0&&n2===0) continue;
-          if(V[p][q]>=INF) continue;
-          var pen;
-          if(n1===0||n2===0){
-            var bn=n1+n2;
-            pen=rTbl(RBULGE,bn);
-            if(bn===1) pen+=rStack(s[i],s[p],s[q],s[j]);
-            else pen+=rEndPen(s[i],s[j])+rEndPen(s[p],s[q]);
-          } else if(n1===1&&n2===1){
-            pen=1.0;                       /* 1×1 iç ilmek — yaklaşık */
-          } else {
-            pen=rTbl(RILOOP,n1+n2)+0.6*Math.abs(n1-n2);
-            pen+=rEndPen(s[i],s[j])+rEndPen(s[p],s[q]);
-          }
-          var vv=V[p][q]+pen;
-          if(vv<bestV){bestV=vv;tV={t:'i',p:p,q:q};}
-        }
-      }
-      V[i][j]=bestV; VT[i][j]=tV;
-    }
-    var bestW=0,tW=null;
-    if(W[i+1][j]<bestW){bestW=W[i+1][j];tW={t:'l'};}
-    if(W[i][j-1]<bestW){bestW=W[i][j-1];tW={t:'r'};}
-    if(V[i][j]<bestW){bestW=V[i][j];tW={t:'v'};}
-    for(var k=i+1;k<j;k++){
-      var mv=W[i][k]+W[k+1][j];
-      if(mv<bestW){bestW=mv;tW={t:'m',k:k};}
-    }
-    W[i][j]=bestW; WT[i][j]=tW;
-  }
-  var pairs=[];
-  (function tw(a,b){
-    if(a>=b) return;
-    var t=WT[a][b]; if(!t) return;
-    if(t.t==='l') return tw(a+1,b);
-    if(t.t==='r') return tw(a,b-1);
-    if(t.t==='m'){ tw(a,t.k); return tw(t.k+1,b); }
-    return tv(a,b);
-  })(0,n-1);
-  function tv(a,b){
-    pairs.push([a,b]);
-    var t=VT[a][b]; if(!t||t.t==='h') return;
-    return tv(t.p,t.q);
-  }
-  pairs.sort(function(a,b){return a[0]-b[0];});
-  return {dg:Math.min(0,W[0][n-1]), pairs:pairs, seq:s};
-}
-/* yapıyı saç tokası/sap/ilmek olarak çözümle */
-function foldParts(r){
-  var m={}, out=[];
-  r.pairs.forEach(function(p){ m[p[0]]=p[1]; });
-  var seen={};
-  r.pairs.forEach(function(p){
-    if(seen[p[0]]) return;
-    /* bu çiftin dışarıdan gelen bir yığını var mı */
-    if(m[p[0]-1]===p[1]+1) return;
-    var a=p[0],b=p[1],len=0;
-    while(m[a]===b){ seen[a]=1; len++; a++; b--; }
-    out.push({start:p[0]+1,end:p[1]+1,stem:len,loop:b-a+1});
-  });
-  return out;
-}
-var RF={seq:'',res:null};
-function showRNAFold(){
-  navTo('showRNAFold',[]);
-  var src=RF.seq;
-  if(!src&&P&&SEL&&SEL.b>SEL.a) src=P.seq.slice(SEL.a,SEL.b);
-  var h='<h2>'+T('RNA ikincil yapısı')+'</h2>';
-  h+='<label class="fl">'+T('RNA veya DNA dizisi (T→U çevrilir)')+'</label>'+
-     '<textarea class="inp m" id="rfSeq" rows="4" autocapitalize="characters" autocorrect="off" '+
-     'spellcheck="false">'+esc(src||'')+'</textarea>';
-  h+='<div class="note">'+T('En fazla 400 nt — 300 nt üzeri telefonda birkaç saniye sürebilir. Dizide bir bölge seçtiyseniz otomatik gelir.')+'</div>';
-  h+='<button class="btn" onclick="runFoldRNA()">'+T('Katla')+'</button>';
-  if(RF.res){
-    var r=RF.res, parts=foldParts(r);
-    h+='<div class="kv"><span class="k">ΔG°37</span><span class="v">'+r.dg.toFixed(1)+' kcal/mol · '+
-       r.seq.length+' nt</span></div>';
-    h+='<div class="kv"><span class="k">'+T('Baz çifti')+'</span><span class="v">'+r.pairs.length+
-       ' · '+parts.length+' '+T('saç tokası')+'</span></div>';
-    h+='<pre class="aln">'+wrapPair(r)+'</pre>';
-    if(parts.length){
-      h+='<h3 class="sub">'+T('Saç tokaları')+'</h3>';
-      parts.sort(function(a,b){return b.stem-a.stem;}).slice(0,10).forEach(function(x){
-        h+='<div class="frag"><b>'+x.stem+' bp</b><span>'+num(x.start)+'–'+num(x.end)+
-           ' · '+T('ilmek')+' '+x.loop+' nt</span>'+
-           '<em class="m">'+r.seq.slice(x.start-1,x.end)+'</em></div>';
-      });
-    }
-    h+='<button class="btn sec" onclick="copy(\''+foldDots(r)+'\',this,T(\'Kopyalandı ✓\'))">'+
-       T('Nokta-parantez kopyala')+'</button>';
-  }
-  h+='<div class="note">'+T('Watson–Crick yığın enerjileri ve AU/GU uç cezası Turner 2004\'tendir. GU yığınları, terminal uyumsuzluklar ve uzun ilmekler yaklaşık değerlerle hesaplanır, bu yüzden ΔG RNAfold/mfold\'dan birkaç kcal/mol sapabilir; yapının kendisi (sap ve ilmek konumları) genellikle aynı çıkar.')+'</div>';
-  openSheet(h);
-}
-function wrapPair(r){
-  var dots=foldDots(r), s=r.seq, W=42, o='';
-  for(var i=0;i<s.length;i+=W){
-    o+=String(i+1).padStart(5,' ')+' '+s.substr(i,W)+'\n      '+dots.substr(i,W)+'\n';
-  }
-  return esc(o);
-}
-function runFoldRNA(){
-  var v=(document.getElementById('rfSeq').value||'').toUpperCase().replace(/[^ACGTU]/g,'');
-  if(v.length<10){ RF.res=null; RF.seq=v; showRNAFold(); return; }
-  RF.seq=v.slice(0,400);
-  RF.res=foldRNA(RF.seq);
-  showRNAFold();
-}
-
-/* ===================== Konuma göre düzenleme önerileri =====================
-   Bir baz seçildiğinde: o bazı hangi base editör değiştirebilir, prime editörle
-   ne yapılabilir, SDM ile hangi aminoasit değişimleri mümkün.                  */
-var BEWANT={C:{k:'C',to:'T',strand: 1,plus:'C→T'},
-            G:{k:'C',to:'T',strand:-1,plus:'G→A'},
-            A:{k:'A',to:'G',strand: 1,plus:'A→G'},
-            T:{k:'A',to:'G',strand:-1,plus:'T→C'}};
-function goBePos(){
-  var v=+(document.getElementById('bePos')||{}).value||0;
-  if(v<1||v>P.len){ return; }
-  BE.pos=v; navReset(); showBaseSuggest(v,v);
-}
-function beSuggestAt(pos){
-  var b=P.seq[(pos-1+P.len)%P.len], want=BEWANT[b];
-  if(!want) return null;
-  var L=P.len, out=[];
-  function at(i){ return P.seq[((i-1)%L+L)%L]; }     /* 1-tabanlı, dairesel */
-  for(var key in BEDITORS){
-    if(!BEDITORS.hasOwnProperty(key)) continue;
-    var E=BEDITORS[key];
-    if(E.k!==want.k) continue;
-    var pamRx=new RegExp('^'+iupacRe(E.pam)+'$'), cand=[];
-    var cfg={pam:E.pam,len:E.len,side:3,cut:17};   /* skorlama findGuides ile aynı yoldan */
-    /* hedef bazı pencereye alan protospacer başlangıçları doğrudan hesaplanır:
-       artı iplikte start = pos-q+1, eksi iplikte start = pos-len+q  (q = pencere konumu) */
-    for(var q=E.w[0];q<=E.w[1];q++){
-      var st=(want.strand===1)? pos-q+1 : pos-E.len+q;
-      if(!P.circular&&(st<1||st+E.len-1+E.pam.length>L)) continue;
-      var proto='',pam='',j;
-      if(want.strand===1){
-        for(j=0;j<E.len;j++) proto+=at(st+j);
-        for(j=0;j<E.pam.length;j++) pam+=at(st+E.len+j);
-      } else {
-        var raw='';
-        for(j=0;j<E.len;j++) raw+=at(st+j);
-        proto=rc(raw);
-        var praw='';
-        for(j=0;j<E.pam.length;j++) praw+=at(st-E.pam.length+j);
-        pam=rc(praw);
-      }
-      if(!/^[ACGT]+$/.test(proto)||!/^[ACGT]+$/.test(pam)) continue;
-      if(!pamRx.test(pam)) continue;
-      if(proto[q-1]!==E.k) continue;                  /* olamaz ama güvenlik için */
-      var g={start:((st-1)%L+L)%L+1, strand:want.strand, proto:proto, pam:pam};
-      /* penceredeki tüm hedef bazlar + kenar */
-      var hits=[], bys=[];
-      for(var r=1;r<=proto.length;r++){
-        if(proto[r-1]!==E.k) continue;
-        var gp=protoPos(g,r,E.len); gp=((gp-1)%L+L)%L+1;
-        var rec={pos:r, gpos:gp, ctx:(r>1?proto[r-2]:'-'), peak:(r>=5&&r<=7)};
-        if(r>=E.w[0]&&r<=E.w[1]) hits.push(rec);
-        else if(r<=E.w[1]+2&&r>=E.w[0]-1) bys.push(rec);
-      }
-      if(!hits.length) continue;
-      scoreGuide(g,cfg);
-      g.edits=hits; g.near=bys; g.ed=E; g.editor=key;
-      g.target=hits.filter(function(x){return x.gpos===pos;})[0];
-      if(!g.target) continue;
-      g.bystand=hits.length-1;
-      cand.push(g);
-    }
-    if(!cand.length) continue;
-    var mid=(E.w[0]+E.w[1])/2;
-    cand.sort(function(x,y){
-      if(x.bystand!==y.bystand) return x.bystand-y.bystand;
-      var px=x.target.peak?0:1, py=y.target.peak?0:1;
-      if(px!==py) return px-py;
-      if(y.score!==x.score) return y.score-x.score;
-      var dx=Math.abs(x.target.pos-mid), dy=Math.abs(y.target.pos-mid);
-      if(dx!==dy) return dx-dy;                    /* pencere merkezine yakın olan */
-      return x.start-y.start;
-    });
-    out.push({key:key,E:E,best:cand[0],n:cand.length});
-  }
-  out.sort(function(x,y){
-    var tx=x.E.tier||1, ty=y.E.tier||1;
-    if(tx!==ty) return tx-ty;                       /* önce standart PAM'ler */
-    if(x.best.bystand!==y.best.bystand) return x.best.bystand-y.best.bystand;
-    var px=x.best.target.peak?0:1, py=y.best.target.peak?0:1;
-    if(px!==py) return px-py;
-    return y.best.score-x.best.score;
-  });
-  return {pos:pos, base:b, want:want, editors:out,
-          best:(out.length?(out[0].E.tier||1):0)};
-}
-function showBaseSuggest(a,b){
-  navTo('showBaseSuggest',[a,b]);
+/* --- gRNA tarayıcı: bölgedeki rehberleri listele, seçileni kaydet --- */
+var GSCAN={enz:'SpCas9'};
+function showGuideScan(){
+  navTo('showGuideScan',[]);
   if(!P){ sheetError(T('Önce bir dizi açın.')); return; }
-  a=a||((SEL?SEL.a:0)+1); b=b||(SEL?SEL.b:a);
-  if(b-a+1>10) b=a+9;
-  var h='<h2>'+T('Base editör önerisi')+'</h2>';
-  h+='<div class="kv"><span class="k">'+T('Konum')+'</span><span class="v m">'+
-     num(a)+(b>a?'–'+num(b):'')+' · '+P.seq.slice(a-1,b)+'</span></div>';
-  var flat=[], any=0;
-  for(var p=a;p<=b;p++){
-    var S=beSuggestAt(p);
-    if(!S) continue;
-    var cons=null;
-    if(S.editors.length) cons=editConsequence(p,S.editors[0].best.strand,S.want.k,S.want.to);
-    h+='<h3 class="sub">'+num(p)+' · '+S.base+' → '+S.want.plus.split('→')[1]+
-       ' <span style="font-weight:400;color:var(--fg3)">('+(S.want.k==='C'?'CBE':'ABE')+
-       (S.want.strand<0?', '+T('ters iplik'):'')+')</span></h3>';
-    if(cons&&cons.aa) h+='<div class="note">'+esc(cons.feat)+': '+cons.codon+'→'+cons.ncodon+
-       ' · <b class="'+(cons.stop?'bad':cons.silent?'good':'warn')+'">'+cons.aa+'</b>'+
-       (cons.stop?' · '+T('durdurma kodonu'):cons.silent?' · '+T('sessiz'):'')+'</div>';
-    if(!S.editors.length){
-      h+='<div class="note warn">'+T('SpRY dahil hiçbir PAM bu bazı düzenleme penceresine almıyor — prime editör gerekir.')+'</div>';
-      continue;
-    }
-    any++;
-    var lastTier=0;
-    S.editors.forEach(function(o){
-      var tr=o.E.tier||1;
-      if(tr!==lastTier){
-        lastTier=tr;
-        h+='<div class="tierhd t'+tr+'">'+
-           [,T('standart PAM (NGG) — yabanıl tip SpCas9'),
-             T('genişletilmiş PAM — SpG / SpCas9-NG / SaCas9-KKH'),
-             T('SpRY · NRN — tercih edilen PAM sınıfı'),
-             T('SpRY · NYN — ~%50 aktivite, son çare')][tr]+'</div>';
-        if(PAMNOTE[tr]) h+='<div class="note sm">'+esc(PAMNOTE[tr])+'</div>';
-      }
-      var idx=flat.length; flat.push(o.best);
-      h+='<div class="guide" onclick="showBaseGuide('+idx+')">'+
-         '<code>'+winMark(o.best,o.E)+'<i>'+o.best.pam+'</i></code>'+
-         '<div class="gmeta"><b class="'+(o.best.bystand===0?'good':o.best.bystand===1?'warn':'bad')+'">'+
-         (o.best.bystand?'+'+o.best.bystand:'✓')+'</b>'+
-         '<span>'+esc(o.E.n)+'</span>'+
-         '<em>'+T('pencere konumu')+' '+o.best.target.pos+
-         (o.best.target.peak?' · '+T('tepe bölge'):'')+' · '+
-         (o.best.bystand?o.best.bystand+' '+T('bystander'):T('bystander yok'))+' · '+
-         T('skor')+' '+o.best.score+'</em></div></div>';
-    });
+  var reg=(SEL&&SEL.b>SEL.a)?[SEL.a+1,SEL.b]:null;
+  var h='<h2>'+T('gRNA tara')+'</h2>';
+  h+='<label class="fl">'+T('Nükleaz')+'</label><select class="inp" onchange="GSCAN.enz=this.value;showGuideScan()">';
+  for(var k in PAMS) if(PAMS.hasOwnProperty(k))
+    h+='<option value="'+k+'"'+(GSCAN.enz===k?' selected':'')+'>'+esc(PAMS[k].n)+'</option>';
+  h+='</select>';
+  var E=PAMS[GSCAN.enz]||PAMS.SpCas9;
+  if(PAMNOTE[E.tier]) h+='<div class="note warn">'+esc(PAMNOTE[E.tier])+'</div>';
+  h+='<div class="kv"><span class="k">'+T('Bölge')+'</span><span class="v m">'+
+     (reg?num(reg[0])+'–'+num(reg[1]):T('tüm dizi'))+'</span></div>';
+  if(!reg) h+='<div class="note">'+T('Dizide bir bölge seçerseniz yalnız oraya düşen rehberler listelenir.')+'</div>';
+  var span=reg?(reg[1]-reg[0]+1):P.len;
+  if(span>6000){ h+='<div class="err">'+T('Bölge çok büyük — en fazla 6 kb.')+'</div>'; openSheet(h); return; }
+  var R=findGuides(P.seq,P.circular,GSCAN.enz,reg);
+  for(var i=0;i<R.guides.length;i++){
+    var gg=R.guides[i];
+    gg.off=guideSpecificity(gg,P.seq,P.circular,R.cfg);
   }
-  window.__BEG=flat;
-  if(!any){
-    h+='<div class="empty">'+T('SpRY dahil hiçbir PAM bu baz(lar)ı düzenleme penceresine almıyor — base editör burada çalışmaz.')+'</div>';
-    h+='<button class="btn" onclick="navReset();SEL={a:'+(a-1)+',b:'+b+'};setSelBar();'+
-       'PE.newSeq=null;PE.res=null;showPrimeEdit()">'+T('Prime editörle dene')+'</button>';
-  } else
-  h+='<div class="note">'+T('Yeşil ✓ = pencerede başka hedef baz yok (saf ürün). Sarı/kırmızı sayı, aynı pencereye düşen bystander sayısıdır.')+'</div>';
-  h+='<button class="btn sec" onclick="navReset();BE.region=['+Math.max(1,a-40)+','+
-     Math.min(P.len,b+40)+'];showBaseEdit()">'+T('Bu bölgenin tüm rehberleri')+'</button>';
+  R.guides.sort(function(a,b){ return b.score-a.score; });
+  window.__GSC={g:R.guides,E:R.cfg,key:GSCAN.enz};
+  h+='<div class="kv"><span class="k">'+T('Bulunan')+'</span><span class="v">'+R.guides.length+' '+T('rehber')+'</span></div>';
+  if(!R.guides.length) h+='<div class="note">'+T('Bu bölgede bu PAM için rehber yok.')+'</div>';
+  var have={};
+  guidesOf().forEach(function(f){ have[f.grna.proto]=1; });
+  for(i=0;i<Math.min(R.guides.length,30);i++){
+    var g=R.guides[i];
+    h+='<div class="guide"><code>'+esc(g.proto)+'<i>'+esc(g.pam)+'</i></code>'+
+       '<div class="gmeta"><b class="'+(g.score>=80?'good':g.score>=60?'warn':'bad')+'">'+
+       g.score+'/100</b> <span>'+num(g.start)+' · '+T(g.strand===-1?'ters':'düz')+
+       (g.off?' · '+T('özgüllük')+' '+g.off.spec+(g.off.risky.length?' · '+g.off.risky.length+' '+T('riskli')+'':''):'')+'</span>'+
+       (have[g.proto]?'<em class="tag">'+T('eklendi')+'</em>':
+        '<button class="chip" onclick="gAddFromScan('+i+')">+ '+T('listeye ekle')+'</button>')+
+       '</div></div>';
+  }
   openSheet(h);
 }
-
-/* ---- SDM önerisi: seçili baz ya da kodon ---- */
-function sdmBaseOptions(pos){
-  var cur=P.seq[pos-1], out=[];
-  ['A','C','G','T'].forEach(function(nb){
-    if(nb===cur) return;
-    var c=codonChangeAt(pos,nb);
-    out.push({to:nb, cons:c});
-  });
-  return out;
+function gAddFromScan(i){
+  var S=window.__GSC; if(!S||!S.g[i]) return;
+  var E=S.E; E.key=S.key;
+  addGuide(S.g[i],E);
+  showGuideScan();
 }
-function codonChangeAt(gpos,newBase){
+
+/* ===================== CRISPR sgRNA tasarımı =====================
+   PAM tarama + basit kalite skoru + plazmid içi off-target.
+   Skor, yayımlanmış bir on-target modeli (Doench/Rule Set 2) DEĞİLDİR;
+   yaygın tasarım kurallarının (GC, poliT, kendi kendine tamamlayıcılık,
+   uç nükleotidler) bir özetidir.                                            */
+var PAMS={
+  'SpCas9':{pam:'NGG', len:20, side:3, cut:17, tier:1, n:'SpCas9 · NGG'},
+  'SpG':{pam:'NGN', len:20, side:3, cut:17, tier:2, n:'SpG / SpCas9-NG · NGN'},
+  'SpRY':{pam:'NRN', len:20, side:3, cut:17, tier:3, n:'SpRY · NRN (tercih edilen)'},
+  'SpRY-NYN':{pam:'NYN', len:20, side:3, cut:17, tier:4, n:'SpRY · NYN (NRN\'in ~yarısı kadar aktif)'},
+  'SaCas9':{pam:'NNGRRT', len:21, side:3, cut:18, tier:2, n:'SaCas9 · NNGRRT'},
+  'SaCas9-KKH':{pam:'NNNRRT', len:21, side:3, cut:18, tier:2, n:'SaCas9-KKH · NNNRRT'},
+  'Cas12a':{pam:'TTTV', len:23, side:5, cut:18, tier:2, n:'Cas12a/Cpf1 · TTTV'}
+};
+/* PAM sınıfına göre uyarı metni */
+var PAMNOTE={
+  1:'',
+  2:T('Genişletilmiş PAM — yabanıl tip SpCas9 ile çalışmaz, SpG/SpCas9-NG ya da ilgili ortolog gerekir.'),
+  3:T('SpRY gerektirir. NRN, SpRY\'ın tercih ettiği sınıftır. Genişletilmiş PAM tanıması nedeniyle off-target riski için literatür bölünmüş: Walton 2020 yabanıl tipe benzer düzeyler bildiriyor, sonraki çalışmalar artış görüp HF1 sürümünü öneriyor.'),
+  4:T('SpRY gerektirir ve NYN, NRN\'e kıyasla ortalama ~%50 aktiviteyle çalışır — yalnızca başka seçenek yoksa.')
+};
+function pamRe(p){ return new RegExp(iupacRe(p),'g'); }
+
+function findGuides(seq,circular,enzKey,region){
+  var E=PAMS[enzKey]||PAMS.SpCas9, L=seq.length;
+  var pad=Math.max(40,E.len+10);
+  var hay=circular?seq+seq.slice(0,pad):seq;
+  var out=[];
+  function add(start,strand,prot,pam){
+    if(!/^[ACGT]+$/.test(prot)||!/^[ACGT]+$/.test(pam)) return;
+    var s1=((start%L)+L)%L;
+    out.push({start:s1+1,strand:strand,proto:prot,pam:pam});
+  }
+  var re=pamRe(E.pam),m;
+  while((m=re.exec(hay))!==null){
+    var pi=m.index;
+    if(pi<L){
+      if(E.side===3){                      /* PAM protospacer'ın 3' ucunda */
+        var ps=pi-E.len;
+        if(ps>=0) add(ps, 1, hay.substr(ps,E.len), m[0]);
+      } else {                             /* Cas12a: PAM 5' ucunda */
+        var ps2=pi+m[0].length;
+        if(ps2+E.len<=hay.length) add(ps2, 1, hay.substr(ps2,E.len), m[0]);
+      }
+    }
+    re.lastIndex=pi+1;
+  }
+  var rev=rc(hay), RL=rev.length;
+  var re2=pamRe(E.pam),m2;
+  while((m2=re2.exec(rev))!==null){
+    var qi=m2.index;
+    var top;
+    if(E.side===3){
+      var qs=qi-E.len;
+      if(qs>=0){
+        top=RL-(qs+E.len);                 /* rev koordinatı → üst iplik başlangıcı */
+        if(top<L) add(top, -1, rev.substr(qs,E.len), m2[0]);
+      }
+    } else {
+      var qs2=qi+m2[0].length;
+      if(qs2+E.len<=RL){
+        top=RL-(qs2+E.len);
+        if(top<L) add(top, -1, rev.substr(qs2,E.len), m2[0]);
+      }
+    }
+    re2.lastIndex=qi+1;
+  }
+  if(region){
+    out=out.filter(function(g){
+      var a=g.start, b=g.start+E.len-1;
+      return a>=region[0]&&b<=region[1];
+    });
+  }
+  /* skorla */
+  for(var i=0;i<out.length;i++) scoreGuide(out[i],E);
+  out.sort(function(a,b){return b.score-a.score;});
+  return {guides:out, cfg:E};
+}
+/* ---- sgRNA skorlaması ----
+   Bu yayımlanmış bir on-target modeli (Doench Rule Set 2 / CRISPRscan vb.) DEĞİLDİR;
+   bunlar eğitilmiş modellerdir ve burada yeniden üretilemez. Aşağıdaki skor,
+   tasarım kılavuzlarında yaygın kabul gören altı ölçütün ağırlıklı toplamıdır ve
+   her bileşeni arayüzde ayrı ayrı gösterilir.                                    */
+function scoreGuide(g,E){
+  var p=g.proto, n=p.length, parts=[], warn=[];
+  function add(key,got,max,note){ parts.push({k:key,v:Math.round(got),m:max,n:note}); }
+
+  /* 1. GC içeriği — 50% tepe, 25%/80% sınırlarında sıfır (25 puan) */
+  var gc=gcPct(p), gcp;
+  if(gc<25||gc>80) gcp=0;
+  else gcp=25*(1-Math.abs(gc-50)/30);
+  gcp=Math.max(0,gcp);
+  add('GC',gcp,25,gc.toFixed(0)+'%');
+  if(gc<30||gc>75) warn.push(gc<30?T('GC düşük'):T('GC yüksek'));
+
+  /* 2. Pol III terminatörü (20 puan) */
+  var tp=20, tn=T('yok');
+  if(/TTTTT/.test(p)){ tp=0; tn='TTTTT'; warn.push('poli-T (TTTTT)'); }
+  else if(/TTTT/.test(p)){ tp=4; tn='TTTT'; warn.push('poli-T'); }
+  else if(/TTT/.test(p)){ tp=14; tn='TTT'; }
+  add('poli-T',tp,20,tn);
+
+  /* 3. Homopolimer / tekrar (15 puan) */
+  var run=maxRunOf(p), rp=run<=3?15:(run===4?9:(run===5?4:0));
+  add(T('tekrar'),rp,15,run+'×');
+  if(run>=5) warn.push(run+'× '+T('tekrar'));
+
+  /* 4. Kendi ikincil yapısı (20 puan) */
+  var dg=0;
+  try{ var f=foldDNA(p); dg=f.dg; }catch(e){}
+  var sp=dg>=-2?20:Math.max(0,20*(1-(-dg-2)/6));
+  add('ΔG',sp,20,dg.toFixed(1)+' kcal/mol');
+  if(dg<-4) warn.push(T('saç tokası'));
+
+  /* 5. Çekirdek (PAM'e komşu 8 nt) GC dengesi (10 puan) */
+  var seed=E.side===3?p.slice(-8):p.slice(0,8);
+  var sgc=gcPct(seed);
+  var sgp=(sgc>=25&&sgc<=75)?10:Math.max(0,10-Math.abs(sgc-50)/5);
+  add(T('çekirdek GC'),sgp,10,sgc.toFixed(0)+'%');
+
+  /* 6. PAM'e komşu son nükleotid: G tercih edilir (10 puan) */
+  var last=E.side===3?p[n-1]:p[0];
+  var lp=last==='G'?10:(last==='C'?4:6);
+  add(T('PAM komşusu'),lp,10,last);
+
+  var total=0,maxT=0;
+  for(var i=0;i<parts.length;i++){ total+=parts[i].v; maxT+=parts[i].m; }
+  g.gc=gc; g.warn=warn; g.dg=dg; g.parts=parts; g.seedGC=sgc;
+  g.score=Math.max(0,Math.min(100,Math.round(total*100/maxT)));
+
+  /* kesim noktası (üst iplik koordinatı) */
+  if(E.side===3)
+    g.cut = g.strand===1 ? g.start+E.cut-1 : g.start+(E.len-E.cut)+1;
+  else
+    g.cut = g.strand===1 ? g.start+E.cut-1 : g.start+(E.len-E.cut)+1;
+  return g;
+}
+
+/* ---- plazmit içi özgüllük ----
+   Hsu ve ark. 2013: Cas9 uyumsuzluklara konuma bağlı tolerans gösterir; PAM'e
+   yakın (çekirdek) uyumsuzluklar kesimi çok daha güçlü engeller. Aşağıdaki
+   ağırlıklandırma bu niteliksel bulguya dayanır, MIT skorunun kendisi değildir. */
+function offRisk(g,hit,E){
+  /* hit.mm: uyumsuzluk sayısı; konumları bilmiyorsak sayıya göre kabaca değerlendir */
+  if(hit.full) return 100;
+  var r=100;
+  r-= hit.mm*22;
+  if(hit.tail3>=8) r+=15;            /* PAM'e komşu 8 nt tam oturuyorsa risk artar */
+  else if(hit.tail3>=6) r+=6;
+  else r-=20;
+  if(hit.len<16) r-=25;
+  return Math.max(0,Math.min(100,Math.round(r)));
+}
+function guideSpecificity(g,seq,circular,E){
+  var o=guideOffTargets(g,seq,circular,E);
+  var worst=0, risky=[];
+  for(var i=0;i<o.off.length;i++){
+    var r=offRisk(g,o.off[i],E);
+    o.off[i].risk=r;
+    if(r>worst) worst=r;
+    if(r>=35) risky.push(o.off[i]);
+  }
+  o.off.sort(function(a,b){return b.risk-a.risk;});
+  return {off:o.off, risky:risky, spec:Math.max(0,100-worst), seed:o.seed};
+}
+
+/* plazmid içi off-target: seed bölgesi (PAM'e komşu 12 nt) eşleşmeleri */
+function guideOffTargets(g,seq,circular,E){
+  var seed = E.side===3 ? g.proto.slice(-12) : g.proto.slice(0,12);
+  var hits=blastSeq(g.proto,seq,{circular:circular,minLen:12,maxMm:5,max:12,seed:10});
+  var off=[], onPos=g.start-1;
+  for(var i=0;i<hits.length;i++){
+    var h=hits[i];
+    /* hedefin kendisi: aynı konum ve aynı iplik */
+    if(h.strand===g.strand && Math.abs(h.start-onPos)<3) continue;
+    if(h.len>=15&&h.mm<=4) off.push(h);
+  }
+  return {seed:seed, off:off};
+}
+
+/* ===================== Base editör gRNA tasarımı =====================
+   Konumlandırma: protospacer'ın 5′ ucu (PAM'den uzak) = 1, PAM = 21–23.
+   Pencereler yayımlanmış ölçümlerden: BE4/BE4max C→T 4–8 (Koblan 2018),
+   ABE7.10 A→G 4–7, ABE8e ~4–8, dar varyantlar (YE1) 5–6 (Komor/Gaudelli dizisi).
+   Bağlam: rAPOBEC1 TC'yi tercih eder, GC'yi hoş görmez — verim notu olarak gösterilir. */
+var BEDITORS={
+  'BE4max'      :{k:'C',to:'T',w:[4,8], pam:'NGG',   len:20,tier:1,n:'BE4max · CBE · C→T'},
+  'YE1-BE4'     :{k:'C',to:'T',w:[5,6], pam:'NGG',   len:20,tier:1,n:'YE1-BE4 · dar pencere'},
+  'evoAPOBEC'   :{k:'C',to:'T',w:[4,9], pam:'NGG',   len:20,tier:1,n:'evoAPOBEC1-BE4 · geniş'},
+  'ABE7.10'     :{k:'A',to:'G',w:[4,7], pam:'NGG',   len:20,tier:1,n:'ABE7.10 · ABE · A→G'},
+  'ABE8e'       :{k:'A',to:'G',w:[4,8], pam:'NGG',   len:20,tier:1,n:'ABE8e · daha etkin, daha çok bystander'},
+  'BE4-NG'      :{k:'C',to:'T',w:[4,8], pam:'NGN',   len:20,tier:2,n:'BE4 + SpG / SpCas9-NG · NGN'},
+  'ABE8e-NG'    :{k:'A',to:'G',w:[4,8], pam:'NGN',   len:20,tier:2,n:'ABE8e + SpG / SpCas9-NG · NGN'},
+  'BE4-SaKKH'   :{k:'C',to:'T',w:[3,12],pam:'NNNRRT',len:21,tier:2,n:'BE4 + SaCas9-KKH · NNNRRT'},
+  'BE4-SpRY'    :{k:'C',to:'T',w:[4,8], pam:'NRN',   len:20,tier:3,n:'BE4 + SpRY · NRN'},
+  'ABE8e-SpRY'  :{k:'A',to:'G',w:[4,8], pam:'NRN',   len:20,tier:3,n:'ABE8e + SpRY · NRN'},
+  'BE4-SpRY-Y'  :{k:'C',to:'T',w:[4,8], pam:'NYN',   len:20,tier:4,n:'BE4 + SpRY · NYN (düşük aktivite)'},
+  'ABE8e-SpRY-Y':{k:'A',to:'G',w:[4,8], pam:'NYN',   len:20,tier:4,n:'ABE8e + SpRY · NYN (düşük aktivite)'}
+};
+/* protospacer konumu p (1..len) → plazmit koordinatı (1-tabanlı) */
+function protoPos(g,p,len){
+  return g.strand===1 ? g.start+p-1 : g.start+len-p;
+}
+function baseEditScan(seq,circular,key,region){
+  var E=BEDITORS[key]||BEDITORS.BE4max;
+  var cfg={pam:E.pam,len:E.len,side:3,cut:17};
+  PAMS.__be=cfg;
+  var R=findGuides(seq,circular,'__be',region);
+  delete PAMS.__be;
+  var out=[];
+  for(var i=0;i<R.guides.length;i++){
+    var g=R.guides[i], p=g.proto, hits=[], bys=[];
+    for(var q=1;q<=p.length;q++){
+      if(p[q-1]!==E.k) continue;
+      var inw=(q>=E.w[0]&&q<=E.w[1]);
+      var rec={pos:q, gpos:protoPos(g,q,E.len), ctx:(q>1?p[q-2]:'-'),
+               peak:(q>=5&&q<=7)};
+      if(inw) hits.push(rec); else if(q<=E.w[1]+2&&q>=E.w[0]-1) bys.push(rec);
+    }
+    if(!hits.length) continue;
+    g.edits=hits; g.near=bys; g.ed=E; g.editor=key;
+    out.push(g);
+  }
+  return {guides:out, cfg:E};
+}
+/* bir düzenlemenin protein sonucu */
+function editConsequence(gpos,strand,from,to){
+  /* plazmit üzerindeki gpos bazı; guide ters iplikteyse değişim artı iplikte tümleyicidir */
+  var plusFrom=strand===1?from:comp(from), plusTo=strand===1?to:comp(to);
+  var cur=P.seq[(gpos-1+P.len)%P.len];
+  if(cur!==plusFrom) return null;
+  var out={pos:gpos, from:plusFrom, to:plusTo, feat:null, aa:null};
   for(var i=0;i<P.features.length;i++){
     var f=P.features[i];
     if(f.type!=='CDS') continue;
-    var L=f.end-f.start+1; if(L%3!==0) continue;
-    if(gpos<f.start||gpos>f.end) continue;
-    var off=(f.strand===1)?(gpos-f.start):(f.end-gpos);
+    var L=f.end-f.start+1;
+    if(L%3!==0) continue;
+    var off;
+    if(f.strand===1){ if(gpos<f.start||gpos>f.end) continue; off=gpos-f.start; }
+    else { if(gpos<f.start||gpos>f.end) continue; off=f.end-gpos; }
     var ci=Math.floor(off/3), ri=off%3;
-    var cds=P.seq.slice(f.start-1,f.end); if(f.strand===-1) cds=rc(cds);
-    var cod=cds.substr(ci*3,3); if(cod.length<3) continue;
-    var nb=(f.strand===1)?newBase:comp(newBase);
+    var cdsSeq=P.seq.slice(f.start-1,f.end);
+    if(f.strand===-1) cdsSeq=rc(cdsSeq);
+    var cod=cdsSeq.substr(ci*3,3);
+    if(cod.length<3) continue;
+    var nb=(f.strand===1)?plusTo:comp(plusTo);
     var ncod=cod.substr(0,ri)+nb+cod.substr(ri+1);
-    return {feat:f.name, codon:cod, ncodon:ncod, i:ci+1,
-            aa:(CODON[cod]||'?')+(ci+1)+(CODON[ncod]||'?'),
-            silent:CODON[cod]===CODON[ncod], stop:CODON[ncod]==='*'};
+    out.feat=f.name; out.codon=cod; out.ncodon=ncod;
+    out.aa=(CODON[cod]||'?')+(ci+1)+(CODON[ncod]||'?');
+    out.silent=(CODON[cod]===CODON[ncod]);
+    out.stop=(CODON[ncod]==='*');
+    break;
   }
-  return null;
+  return out;
 }
-function showSdmSuggest(){
-  navTo('showSdmSuggest',[]);
-  if(!P||!SEL){ sheetError(T('Önce dizide bir baz ya da kodon seçin.')); return; }
-  var n=SEL.b-SEL.a;
-  if(n===3&&selCodonInfo()){ navReset(); showMutate(); return; }
-  if(n!==1){ navReset(); showMutPrimer(); return; }
-  var pos=SEL.a+1, cur=P.seq[pos-1];
-  var h='<h2>'+T('Nokta mutasyon önerisi')+'</h2>';
-  h+='<div class="kv"><span class="k">'+T('Konum')+'</span><span class="v m">'+num(pos)+' · '+cur+'</span></div>';
-  var opts=sdmBaseOptions(pos);
-  var bs=beSuggestAt(pos);
-  h+='<h3 class="sub">'+T('Olası değişimler')+'</h3>';
-  opts.forEach(function(o){
-    var beOk=(bs&&bs.editors.length&&bs.want.plus.split('→')[1]===o.to);
-    h+='<div class="frag" onclick="MUT_NEW=\''+o.to+'\';MUT_RES=null;navReset();showMutPrimer()" style="cursor:pointer">'+
-       '<b>'+cur+'→'+o.to+'</b>'+
-       '<span>'+(o.cons?esc(o.cons.feat)+' · '+o.cons.codon+'→'+o.cons.ncodon:T('kodlamayan bölge'))+'</span>'+
-       '<em>'+(o.cons?('<b class="'+(o.cons.stop?'bad':o.cons.silent?'good':'warn')+'">'+o.cons.aa+'</b>'+
-          (o.cons.stop?' · '+T('durdurma kodonu'):o.cons.silent?' · '+T('sessiz'):' · '+T('yanlış anlamlı'))):'')+
-       (beOk?' · <b class="good">'+T('base editörle de yapılabilir')+'</b>':'')+'</em></div>';
-  });
-  h+='<div class="note">'+T('Bir satıra dokununca o değişim için mutagenez primeri tasarlanır.')+'</div>';
-  h+='<h3 class="sub">'+T('Diğer yollar')+'</h3>';
-  if(bs&&bs.editors.length)
-    h+='<button class="btn sec" onclick="navReset();showBaseSuggest('+pos+','+pos+')">'+
-       T('Base editör')+' · '+bs.editors.length+' '+T('uygun editör')+'</button>';
-  h+='<button class="btn sec" onclick="navReset();PE.newSeq=null;PE.res=null;showPrimeEdit()">'+
-     T('Prime editör')+' · '+T('her değişim mümkün')+'</button>';
-  openSheet(h);
-}
-
-var CR={enz:'SpCas9', region:null, min:0};
-var BE={enz:'BE4max', kind:'CBE', region:null};
-function showCRISPR(){
-  navTo('showCRISPR',[]);
+function showBaseEdit(){
+  navTo('showBaseEdit',[]);
   if(!P){ sheetError(T('Önce bir dizi açın.')); return; }
-  var reg=CR.region||(SEL&&SEL.b>SEL.a?[SEL.a+1,SEL.b]:null);
-  if(CR.region) { /* seçimden geldi */ }
-  var h='<h2>'+T('sgRNA tasarımı')+'</h2>';
-  h+='<div class="seg sm">'+Object.keys(PAMS).map(function(k){
-      return '<button class="'+(CR.enz===k?'on':'')+'" onclick="CR.enz=\''+k+'\';showCRISPR()">'+k+'</button>';
-    }).join('')+'</div>';
-  h+='<div class="note">'+esc(PAMS[CR.enz].n)+' · '+PAMS[CR.enz].len+' nt protospacer</div>';
-  h+='<button class="btn sec" onclick="showOligoPrompt()">'+T('Kendi spacer\'ımı değerlendir')+'</button>';
-  if(PAMNOTE[PAMS[CR.enz].tier||1])
-    h+='<div class="note warn">'+esc(PAMNOTE[PAMS[CR.enz].tier])+'</div>';
+  var reg=BE.region||(SEL&&SEL.b>SEL.a?[SEL.a+1,SEL.b]:null);
+  var h='<h2>'+T('Base editör')+'</h2>';
+  h+='<label class="fl">'+T('Düzenlenecek nükleotid konumu')+'</label>'+
+     '<div class="inrow"><input class="inp" id="bePos" type="number" min="1" max="'+P.len+
+     '" placeholder="'+T('ör.')+' '+num(Math.min(P.len,1800))+'" value="'+(BE.pos||'')+'">'+
+     '<button class="btn" style="margin:0" onclick="goBePos()">'+T('Öner')+'</button></div>';
+  h+='<div class="note">'+T('Konum girip Öner\'e basınca o bazı değiştirebilen editörler ve rehberleri listelenir. Aşağısı bölge taramasıdır.')+'</div>';
+  h+='<button class="btn sec" onclick="showOligoPrompt()">'+T('Kendi rehberimi değerlendir')+'</button>';
+  h+='<label class="fl">'+T('Editör')+'</label><select class="inp" id="beSel">';
+  for(var k in BEDITORS) if(BEDITORS.hasOwnProperty(k))
+    h+='<option value="'+k+'"'+(BE.enz===k?' selected':'')+'>'+esc(BEDITORS[k].n)+'</option>';
+  h+='</select>';
+  var E=BEDITORS[BE.enz]||BEDITORS.BE4max;
+  h+='<div class="note">'+E.k+'→'+E.to+' · '+T('pencere')+' '+E.w[0]+'–'+E.w[1]+
+     ' · PAM '+E.pam+' · '+T('konum 1 = protospacer 5′ ucu, PAM 21–23')+'</div>';
   h+='<div class="kv"><span class="k">'+T('Bölge')+'</span><span class="v m">'+
-     (reg?num(reg[0])+'–'+num(reg[1])+' ('+num(reg[1]-reg[0]+1)+' bp)':T('tüm dizi'))+'</span></div>';
-  if(!reg) h+='<div class="note">'+T('Dizi sekmesinde bir bölge seçerseniz yalnızca orada arar. Tüm plazmit çok fazla sonuç verir.')+'</div>';
-  else h+='<button class="btn sec" style="margin-top:4px" onclick="CR.region=null;showCRISPR()">'+T('Tüm diziye genişlet')+'</button>';
+     (reg?num(reg[0])+'–'+num(reg[1]):T('tüm dizi'))+'</span></div>';
+  if(!reg) h+='<div class="note">'+T('Dizide bir bölge seçin — tüm plazmit çok fazla sonuç verir.')+'</div>';
   var span=reg?(reg[1]-reg[0]+1):P.len;
-  if(span>8000){ h+='<div class="err">'+T('Bölge çok büyük — en fazla 8 kb seçin.')+'</div>'; openSheet(h); return; }
-  var R=findGuides(P.seq,P.circular,CR.enz,reg);
-  var list=R.guides.filter(function(g){return g.score>=CR.min;});
-  h+='<div class="kv"><span class="k">'+T('Bulunan')+'</span><span class="v">'+R.guides.length+
-     ' · '+T('skor ≥')+' '+CR.min+': '+list.length+'</span></div>';
-  h+='<div class="seg sm">'+[0,60,75,85].map(function(v){
-      return '<button class="'+(CR.min===v?'on':'')+'" onclick="CR.min='+v+';showCRISPR()">'+(v?'≥'+v:T('hepsi'))+'</button>';
-    }).join('')+'</div>';
-  window.__GUIDES=list; window.__GCFG=R.cfg;
-  for(var i=0;i<Math.min(list.length,25);i++){
-    var g=list[i];
-    var cls=g.score>=80?'good':(g.score>=65?'warn':'bad');
-    h+='<div class="guide" onclick="showGuide('+i+')">'+
-       '<code>'+g.proto+'<i>'+g.pam+'</i></code>'+
-       '<div class="gmeta"><b class="'+cls+'">'+g.score+'</b>'+
-       '<span>'+(g.strand>0?'→':'←')+' '+num(g.start)+' · '+T('kesim')+' '+num(g.cut)+
-       ' · GC '+g.gc.toFixed(0)+'%</span>'+
-       (g.warn.length?'<em>'+esc(g.warn.join(', '))+'</em>':'')+'</div></div>';
+  if(span>4000){ h+='<div class="err">'+T('Bölge çok büyük — en fazla 4 kb.')+'</div>'; openSheet(h); return; }
+  var R=baseEditScan(P.seq,P.circular,BE.enz||'BE4max',reg);
+  /* sırala: tek hedef + tepe konumu önde */
+  R.guides.sort(function(a,b){
+    var sa=(a.edits.length===1?2:0)+(a.edits.some(function(x){return x.peak;})?1:0);
+    var sb=(b.edits.length===1?2:0)+(b.edits.some(function(x){return x.peak;})?1:0);
+    if(sb!==sa) return sb-sa;
+    return b.score-a.score;
+  });
+  h+='<div class="kv"><span class="k">'+T('Bulunan')+'</span><span class="v">'+R.guides.length+' '+T('rehber')+'</span></div>';
+  window.__BEG=R.guides;
+  for(var i=0;i<Math.min(R.guides.length,25);i++){
+    var g=R.guides[i];
+    h+='<div class="guide" onclick="showBaseGuide('+i+')">'+
+       '<code>'+winMark(g,E)+'<i>'+g.pam+'</i></code>'+
+       '<div class="gmeta"><b class="'+(g.edits.length===1?'good':g.edits.length===2?'warn':'bad')+'">'+
+       g.edits.length+'</b><span>'+(g.strand>0?'→':'←')+' '+num(g.start)+
+       ' · '+T('pencerede')+' '+g.edits.map(function(x){return E.k+x.pos;}).join(',')+
+       ' · '+T('skor')+' '+g.score+'</span>';
+    var cons=g.edits.map(function(x){ var c=editConsequence(x.gpos,g.strand,E.k,E.to); 
+      return c&&c.aa?c.aa:null; }).filter(Boolean);
+    if(cons.length) h+='<em>'+esc(cons.join(', '))+'</em>';
+    h+='</div></div>';
   }
-  if(!list.length) h+='<div class="empty">'+T('Bu eşikte rehber yok.')+'</div>';
-  h+='<div class="note">'+T('Skor altı ölçütün ağırlıklı toplamıdır: GC (25), poli-T (20), ikincil yapı (20), tekrar (15), çekirdek GC (10), PAM komşusu nükleotid (10). Rehbere dokununca dökümü görünür. Bu yayımlanmış bir on-target modeli (Doench Rule Set 2, CRISPRscan) değildir — onlar eğitilmiş modellerdir; nihai seçim için CRISPOR/CHOPCHOP kullanın.')+'</div>';
+  if(!R.guides.length) h+='<div class="empty">'+T('Pencerede düzenlenebilir baz bulunamadı.')+'</div>';
+  h+='<div class="note">'+T('Soldaki sayı pencereye düşen hedef baz sayısıdır — 1 ise saf ürün beklenir, fazlası bystander demektir. Pencere köşeli parantezle gösterilir.')+'</div>';
   openSheet(h);
+  var sel=document.getElementById('beSel');
+  if(sel) sel.addEventListener('change',function(){ BE.enz=this.value; showBaseEdit(); });
 }
-/* sgRNA klonlama oligosu satırı */
-function oligoRow(tag,seq,note){
-  return '<div class="pline"><span class="tag'+(tag==='R'?' r':'')+'">'+tag+'</span>'+
-    '<code>'+seq+'</code>'+
-    '<div class="pmeta">'+seq.length+' nt'+(note?' · '+esc(note):'')+'</div></div>';
-}
-function showGuide(i){
-  navTo('showGuide',[i]);
-  var g=window.__GUIDES[i], E=window.__GCFG;
-  if(!g) return;
-  var sp=guideSpecificity(g,P.seq,P.circular,E);
-  var h='<h2>'+T('sgRNA')+'</h2>';
-  h+='<div class="pcode">'+g.proto+'<span style="color:#e0a96d">'+g.pam+'</span></div>';
-  h+='<div class="kv"><span class="k">'+T('Tasarım skoru')+'</span><span class="v"><b class="'+
-     (g.score>=80?'good':g.score>=65?'warn':'bad')+'">'+g.score+'/100</b></span></div>';
-  /* skorun dökümü */
-  h+='<div class="bufbars">';
-  for(var q=0;q<g.parts.length;q++){
-    var pt=g.parts[q], frac=pt.m?pt.v/pt.m:0;
-    h+='<div class="bb"><span>'+esc(pt.k)+'</span>'+
-       '<div class="bbar"><i style="width:'+Math.max(3,frac*100).toFixed(0)+'%;background:'+
-       (frac>=.9?'#5fcf8a':frac>=.6?'#8bbf6a':frac>=.3?'#e0a96d':'#ef7a68')+'"></i></div>'+
-       '<em>'+pt.v+'/'+pt.m+'</em></div>';
+/* protospacer'ı pencere işaretli göster */
+function winMark(g,E){
+  var p=g.proto, o='';
+  for(var i=0;i<p.length;i++){
+    var q=i+1, inw=(q>=E.w[0]&&q<=E.w[1]);
+    if(q===E.w[0]) o+='[';
+    o+=(inw&&p[i]===E.k)?'<b class="hit">'+p[i]+'</b>':p[i];
+    if(q===E.w[1]) o+=']';
   }
-  h+='</div>';
-  h+='<div class="note">'+g.parts.map(function(x){return esc(x.k)+' '+esc(x.n);}).join(' · ')+'</div>';
-
+  return o;
+}
+function gAddFromBE(i){
+  var g=window.__BEG&&window.__BEG[i]; if(!g) return;
+  var E=g.ed||{};
+  addGuide(g,{len:(E.len||g.proto.length), n:E.n||'', key:E.key||''});
+  setTab('grna'); closeSheet();
+}
+function showBaseGuide(i){
+  navTo('showBaseGuide',[i]);
+  var g=window.__BEG[i]; if(!g) return;
+  var E=g.ed;
+  var h='<h2>'+T('Base editör rehberi')+'</h2>';
+  h+='<button class="btn" onclick="gAddFromBE('+i+')">+ '+T('gRNA listesine ekle')+'</button>';
+  h+='<div class="pcode">'+winMark(g,E)+'<span style="color:#e0a96d">'+g.pam+'</span></div>';
+  h+='<div class="kv"><span class="k">'+T('Editör')+'</span><span class="v">'+esc(E.n)+'</span></div>';
   h+='<div class="kv"><span class="k">'+T('Konum / iplik')+'</span><span class="v m">'+num(g.start)+'–'+
-     num(g.start+g.proto.length-1)+' · '+(g.strand>0?'+':'−')+'</span></div>';
-  h+='<div class="kv"><span class="k">'+T('Kesim noktası')+'</span><span class="v m">'+num(g.cut)+'</span></div>';
-  var fe=featureAt(g.cut-1);
-  if(fe) h+='<div class="kv"><span class="k">Feature</span><span class="v">'+esc(fe)+'</span></div>';
-  if(g.warn.length) h+='<div class="note">'+T('Uyarılar')+': '+esc(g.warn.join(', '))+'</div>';
-
-  h+='<h3 class="sub">'+T('Klonlama oligoları')+'</h3>';
-  h+='<div class="note">'+T('lentiCRISPRv2 / pX330 tipi BsmBI–BbsI vektörler için yapışkan uçlu çift.')+'</div>';
-  var p=g.proto, core=(p[0]==='G'?p.slice(1):p);
-  h+=oligoRow('F','CACCG'+core, (p[0]==='G'?T('5′ G protospacer\'in kendisi'):T('5′ G U6 için eklendi')));
-  h+=oligoRow('R','AAAC'+rc(core)+'C', T('yapışkan uç'));
-
-  h+='<h3 class="sub">'+T('Plazmit içi özgüllük')+'</h3>';
-  h+='<div class="kv"><span class="k">'+T('Özgüllük')+'</span><span class="v"><b class="'+
-     (sp.spec>=80?'good':sp.spec>=50?'warn':'bad')+'">'+sp.spec+'/100</b> · '+
-     sp.off.length+' '+T('ek eşleşme')+'</span></div>';
-  if(!sp.off.length) h+='<div class="note">'+T('Bu plazmitte başka eşleşme yok.')+'</div>';
-  for(var k=0;k<Math.min(sp.off.length,8);k++){
-    var o=sp.off[k];
-    h+='<div class="bhit" onclick="gotoSel('+(o.start+1)+','+o.len+')"><b>'+
-       (o.strand>0?'→':'←')+' '+num(o.start+1)+'–'+num(o.end+1)+'</b>'+
-       '<span>'+o.len+' bp · '+o.mm+' '+T('uyumsuzluk')+" · 3′ "+o.tail3+'/8 · '+
-       T('risk')+' '+o.risk+'</span></div>';
+     num(g.start+E.len-1)+' · '+(g.strand>0?'+':'−')+'</span></div>';
+  h+='<div class="kv"><span class="k">'+T('Tasarım skoru')+'</span><span class="v">'+g.score+'/100</span></div>';
+  h+='<h3 class="sub">'+T('Beklenen düzenlemeler')+'</h3>';
+  for(var k=0;k<g.edits.length;k++){
+    var e=g.edits[k], c=editConsequence(e.gpos,g.strand,E.k,E.to);
+    var ctxNote='';
+    if(E.k==='C'){
+      if(e.ctx==='T') ctxNote=T('TC — APOBEC1 için en iyi bağlam');
+      else if(e.ctx==='G') ctxNote=T('GC — APOBEC1 için zayıf bağlam');
+      else ctxNote=e.ctx+'C';
+    }
+    h+='<div class="frag"><b>'+E.k+e.pos+' → '+E.to+'</b>'+
+       '<span>'+T('plazmit')+' '+num(e.gpos)+(e.peak?' · '+T('tepe bölge'):'')+'</span>'+
+       '<em>'+(c&&c.aa?
+          (esc(c.feat)+': '+c.codon+'→'+c.ncodon+' · <b class="'+(c.stop?'bad':c.silent?'good':'warn')+'">'+c.aa+'</b>'+
+           (c.stop?' · '+T('durdurma kodonu'):c.silent?' · '+T('sessiz'):''))
+          :T('kodlamayan bölge'))+
+       (ctxNote?'<br>'+esc(ctxNote):'')+'</em></div>';
   }
-  h+='<div class="note">'+T('Yalnızca açık plazmit tarandı. Genom geneli için aşağıdaki araçlardan birini kullanın — skor da onların eğitilmiş modellerinden gelir.')+'</div>';
-  h+='<div class="btnrow">'+
-     '<button class="btn sec" onclick="toCrispor(this,'+i+')">CRISPOR</button>'+
-     '<button class="btn sec" onclick="toChopchop(this,'+i+')">CHOPCHOP</button></div>';
-  h+='<button class="btn sec" onclick="guideToFeature('+i+')">'+T('Feature olarak ekle')+'</button>';
-  h+='<button class="btn sec" onclick="gotoSel('+g.start+','+g.proto.length+')">'+T('Dizide göster')+'</button>';
+  if(g.near.length){
+    h+='<h3 class="sub">'+T('Pencere kenarı (düşük olasılıklı)')+'</h3>';
+    for(k=0;k<g.near.length;k++)
+      h+='<div class="note">'+E.k+g.near[k].pos+' · '+T('plazmit')+' '+num(g.near[k].gpos)+'</div>';
+  }
+  h+='<h3 class="sub">'+T('Klonlama oligoları')+'</h3>';
+  var p=g.proto, core=(p[0]==='G'?p.slice(1):p);
+  h+=oligoRow('F','CACCG'+core,(p[0]==='G'?T('5′ G protospacer\'in kendisi'):T('5′ G U6 için eklendi')));
+  h+=oligoRow('R','AAAC'+rc(core)+'C',T('yapışkan uç'));
+  h+='<div class="note">'+T('Base editörlerde kesim olmaz; nikaz ve deaminasyon penceresi esastır. Pencere sınırları yayımlanmış ortalamalardır, diziye göre kayabilir.')+'</div>';
+  h+='<button class="btn sec" onclick="gotoSel('+g.start+','+E.len+')">'+T('Dizide göster')+'</button>';
   openSheet(h);
 }
-/* genom-geneli araçlara aktarım: hedef bölgeyi panoya kopyala, siteyi aç */
-function crisporSeq(i){
-  var g=window.__GUIDES[i];
-  var reg=CR.region;
-  if(reg){
-    var a=Math.max(1,reg[0]-20), b=Math.min(P.len,reg[1]+20);
-    if(b-a+1<=2000) return P.seq.slice(a-1,b);
+
+/* ===================== Prime editör (pegRNA) =====================
+   Anzalone ve ark. tasarım akışı:
+   • Nick, protospacer'ın 17/18. konumları arasında, PAM taşıyan iplikte.
+   • PBS  = başlangıç allelinde, nick'in 5′ yanındaki p nükleotidin ters tümleyeni.
+   • RTT  = istenen allelde, nick'in 3′ yanındaki r nükleotidin ters tümleyeni.
+   • pegRNA 5′→3′: spacer – iskele – RTT – PBS.
+   • RTT'nin 5′ ucu C olmamalı (son sentezlenen baz G olmasın).
+   • PE3: karşı iplikte, peg nick'inden 40–90 nt uzakta ikinci bir nick.          */
+var PEG_SCAF='GTTTTAGAGCTAGAAATAGCAAGTTAAAATAAGGCTAGTCCGTTATCAACTTGAAAAAGTGGCACCGAGTCGGTGC';
+
+function pbsTm(s){ var t=tmNN(s,{na:50,conc:1000}); return t; }
+
+function pegDesign(plus,circular,editA,editB,newSeq,opts){
+  opts=opts||{};
+  var L=plus.length, maxDist=opts.maxDist||26;
+  var delta=newSeq.length-(editB-editA+1);
+  var EP=plus.slice(0,editA-1)+newSeq+plus.slice(editB);     /* düzenlenmiş allel */
+  /* nick adaylarını edit çevresinde ara */
+  var lo=Math.max(1,editA-60), hi=Math.min(L,editB+60);
+  PAMS.__pe={pam:(opts.pam||'NGG'),len:20,side:3,cut:17};
+  var R=findGuides(plus,circular,'__pe',[lo,hi]);
+  delete PAMS.__pe;
+  var out=[];
+  for(var i=0;i<R.guides.length;i++){
+    var g=R.guides[i], rec=null;
+    if(g.strand===1){
+      var nick=g.start+16;                     /* bu bazdan sonra nick */
+      if(nick>=editA) continue;                /* edit nick'in 3′ yanında olmalı */
+      var dist=editA-nick;                     /* +1 = hemen nick'ten sonra */
+      if(dist>maxDist) continue;
+      rec={g:g,nick:nick,dist:dist,
+           pbsOf:function(p){ return rc(plus.slice(nick-p,nick)); },
+           rttOf:function(r){ return rc(EP.slice(nick,nick+r)); },
+           homOf:function(r){ return r-(dist-1)-newSeq.length; }};
+    } else {
+      var nk=g.start+2;                        /* eksi iplikte nick: plus koord. start+3 ile start+2 arası;
+                                                  nk, nick'in 3′ yanındaki ilk baz */
+      if(editB>nk) continue;                   /* edit nick'in 3′ yanında (solda) olmalı */
+      var d2=nk-editB+1;                       /* +1 = hemen nick'ten sonra */
+      if(d2>maxDist) continue;
+      var nkE=nk+delta;
+      rec={g:g,nick:nk,dist:d2,
+           pbsOf:function(p){ return plus.slice(nk,nk+p); },
+           rttOf:function(r){ return EP.slice(nkE-r,nkE); },
+           homOf:function(r){ return r-(d2-1)-newSeq.length; }};
+    }
+    if(!rec) continue;
+    /* PBS: Tm ~37 °C hedefiyle 3 uzunluk */
+    var pbsList=[];
+    for(var p=8;p<=17;p++){
+      var s=rec.pbsOf(p); if(!s||s.length<p) continue;
+      pbsList.push({len:p,seq:s,tm:pbsTm(s),gc:gcPct(s)});
+    }
+    if(!pbsList.length) continue;
+    pbsList.sort(function(a,b){return Math.abs(a.tm-37)-Math.abs(b.tm-37);});
+    var pbsBest=pbsList.slice(0,3).sort(function(a,b){return a.len-b.len;});
+    /* RTT: edit + en az 10 nt 3′ homoloji; kısa/orta/uzun */
+    var need=rec.dist-1+newSeq.length;
+    var rttList=[];
+    for(var r=need+8;r<=Math.min(need+28,60);r++){
+      var t=rec.rttOf(r); if(!t||t.length<r) continue;
+      rttList.push({len:r,seq:t,hom:rec.homOf(r),badG:(t[0]==='C')});
+    }
+    if(!rttList.length) continue;
+    var pick=[];
+    [10,16,22].forEach(function(hw){
+      var c=rttList.filter(function(x){return x.hom>=hw&&!x.badG;})[0]||
+            rttList.filter(function(x){return x.hom>=hw;})[0];
+      if(c&&pick.indexOf(c)<0) pick.push(c);
+    });
+    if(!pick.length) pick=[rttList[0]];
+    out.push({g:g, nick:rec.nick, dist:rec.dist, pbs:pbsBest, rtt:pick,
+              spacer:g.proto, strand:g.strand, score:g.score});
   }
-  /* bölge yoksa ya da çok büyükse rehberin çevresinden 300 bp */
-  var c=g.start, lo=Math.max(1,c-140), hi=Math.min(P.len,c+160);
-  return P.seq.slice(lo-1,hi);
+  /* sırala: nick edite yakın + iyi skor */
+  out.sort(function(a,b){
+    if(a.dist!==b.dist) return a.dist-b.dist;
+    return b.score-a.score;
+  });
+  return {pegs:out, edited:EP, delta:delta};
 }
-function toCrispor(btn,i){
-  copy(crisporSeq(i),btn,T('Kopyalandı — yapıştırın'));
-  setTimeout(function(){ window.open('https://crispor.gi.ucsc.edu/','_blank'); },350);
+/* PE3 / PE3b nicking rehberleri */
+function pe3Guides(plus,circular,pegNick,pegStrand,EP,editA,editB,newLen,pam){
+  PAMS.__pe3={pam:pam||'NGG',len:20,side:3,cut:17};
+  var L=plus.length;
+  var lo=Math.max(1,pegNick-120), hi=Math.min(L,pegNick+120);
+  var R=findGuides(plus,circular,'__pe3',[lo,hi]);
+  var Re=findGuides(EP,false,'__pe3',null);
+  delete PAMS.__pe3;
+  var out=[];
+  for(var i=0;i<R.guides.length;i++){
+    var g=R.guides[i];
+    if(g.strand===pegStrand) continue;                 /* karşı iplikte olmalı */
+    var n2=(g.strand===1)?g.start+16:g.start+2;
+    var d=Math.abs(n2-pegNick);
+    if(d<35||d>95) continue;
+    /* PE3b: spacer yalnızca düzenlenmiş allelde eşleşiyorsa */
+    var pe3b=false;
+    if(g.start>=editA-25&&g.start<=editB+25){
+      var inOrig=plus.indexOf(g.proto)>=0||plus.indexOf(rc(g.proto))>=0;
+      var inEdit=EP.indexOf(g.proto)>=0||EP.indexOf(rc(g.proto))>=0;
+      pe3b=(!inOrig&&inEdit);
+    }
+    out.push({g:g,nick:n2,dist:d,pe3b:pe3b});
+  }
+  /* PE3b önce, sonra mesafesi 40–90'a en yakın olan */
+  out.sort(function(a,b){
+    if(a.pe3b!==b.pe3b) return a.pe3b?-1:1;
+    return Math.abs(a.dist-65)-Math.abs(b.dist-65);
+  });
+  return out.slice(0,6);
 }
-function toChopchop(btn,i){
-  copy(crisporSeq(i),btn,T('Kopyalandı — yapıştırın'));
-  setTimeout(function(){ window.open('https://chopchop.cbu.uib.no/','_blank'); },350);
-}
-function guideToFeature(i){
-  var g=window.__GUIDES[i]; if(!g)return;
-  addFeature('sgRNA '+num(g.start),'misc_feature',g.strand,g.start,g.start+g.proto.length-1,
-             'PAM '+g.pam+' · '+T('kesim')+' '+num(g.cut));
-  closeSheet(); setTab('feat');
+/* PE3b için düzenlenmiş allelde rehber ara */
+function pe3bGuides(EP,pegNickEdited,pegStrand,plus,pam){
+  PAMS.__pe3b={pam:pam||'NGG',len:20,side:3,cut:17};
+  var R=findGuides(EP,false,'__pe3b',null);
+  delete PAMS.__pe3b;
+  var out=[];
+  for(var i=0;i<R.guides.length;i++){
+    var g=R.guides[i];
+    if(g.strand===pegStrand) continue;
+    if(plus.indexOf(g.proto)>=0||plus.indexOf(rc(g.proto))>=0) continue;  /* orijinalde de varsa PE3b değil */
+    var n2=(g.strand===1)?g.start+16:g.start+2;
+    var d=Math.abs(n2-pegNickEdited);
+    if(d>95) continue;
+    out.push({g:g,nick:n2,dist:d,pe3b:true});
+  }
+  out.sort(function(a,b){return a.dist-b.dist;});
+  return out.slice(0,4);
 }
 
-/* ===================== Klonlama =====================
-   Uç uyumu kuralı: bir kesimin üst-iplik çıkıntı dizisi X = seq[min(top,bot)+1 .. max(top,bot)].
-   İki uç, X dizileri aynı VE çıkıntı yönü (5′/3′/küt) aynı ise bağlanır.      */
-function enzOverhang(name){
-  var site=ENZ[name], L=site.length;
-  var top=CUTOFF[name]!==undefined?CUTOFF[name]:Math.floor(L/2);
-  var bot=CUTBOT[name]!==undefined?CUTBOT[name]:(L-top);
-  return {top:top,bot:bot,n:bot-top,
-          type:bot>top?'5':(bot<top?'3':'blunt')};
-}
-/* bir dizide bir enzimin kesimleri: üst ve alt iplik konumları (1-tabanlı, "sonrasından") */
-function cutsOn(seq,circular,name){
-  var site=ENZ[name]; if(!site) return [];
-  var L=seq.length, o=enzOverhang(name), SL=site.length;
-  var pad=Math.max(16,SL+16);
-  var hay=circular?seq+seq.slice(0,pad):seq;
-  var out=[],m,re=new RegExp(iupacRe(site),'g');
-  function add(t,b,st){
-    if(t<1&&!circular) return;
-    if(!circular&&(t>=L||b>=L||t<1||b<1)) return;
-    var tt=circular?((t-1)%L+L)%L+1:t, bb=circular?((b-1)%L+L)%L+1:b;
-    /* ovn: işaretli çıkıntı uzunluğu — normalize edilmemiş farktan, sarmadan etkilenmesin */
-    out.push({enz:name,top:tt,bot:bb,type:o.type,strand:st,ovn:b-t});
-  }
-  while((m=re.exec(hay))!==null){
-    if(m.index<L) add(m.index+o.top,m.index+o.bot,1);
-    re.lastIndex=m.index+1;
-  }
-  if(site!==rc(site)){
-    var re2=new RegExp(iupacRe(rc(site)),'g'),m2;
-    while((m2=re2.exec(hay))!==null){
-      /* ters iplikte: üst-iplik kesimi SL−bot, alt-iplik kesimi SL−top kadar içeride */
-      if(m2.index<L) add(m2.index+SL-o.bot, m2.index+SL-o.top, -1);
-      re2.lastIndex=m2.index+1;
-    }
-  }
-  out.sort(function(a,b){return a.top-b.top;});
-  var u=[]; for(var i=0;i<out.length;i++) if(i===0||out[i].top!==out[i-1].top) u.push(out[i]);
-  return u;
-}
-/* çıkıntı dizisi (üst iplik, 5'→3') */
-function ovSeq(seq,cut){
-  var L=seq.length, n=cut.ovn;
-  if(n===undefined) n=cut.bot-cut.top;
-  if(!n) return '';
-  /* 5′ çıkıntıda üst kesimden, 3′ çıkıntıda alt kesimden |n| baz ileri (sarmalı) */
-  var start=(n>0?cut.top:cut.bot), k=Math.abs(n), s='';
-  for(var i=0;i<k;i++) s+=seq[(start+i)%L];
-  return s;
-}
-/* parçalara ayır: her parçanın sol ve sağ ucu {enz,ov,type} */
-function cutFragments(seq,circular,names){
-  var L=seq.length, cuts=[],i;
-  for(i=0;i<names.length;i++) cuts=cuts.concat(cutsOn(seq,circular,names[i]));
-  cuts.sort(function(a,b){return a.top-b.top;});
-  var uq=[]; for(i=0;i<cuts.length;i++) if(i===0||cuts[i].top!==cuts[i-1].top) uq.push(cuts[i]);
-  cuts=uq;
-  if(!cuts.length) return {frags:[],cuts:[]};
-  var frags=[];
-  function mk(c1,c2){
-    /* c1'den sonraki üst-iplik tabanından c2'nin üst-iplik tabanına kadar */
-    var a=c1.top, b=c2.top, body='';
-    var n=(b-a+L)%L; if(n===0) n=L;
-    for(var k=0;k<n;k++) body+=seq[(a+k)%L];
-    return {seq:body, start:(a%L)+1, end:((b-1)%L)+1, len:n,
-            left:{enz:c1.enz, ov:ovSeq(seq,c1), type:c1.type},
-            right:{enz:c2.enz, ov:ovSeq(seq,c2), type:c2.type}};
-  }
-  if(circular){
-    for(i=0;i<cuts.length;i++) frags.push(mk(cuts[i],cuts[(i+1)%cuts.length]));
-  } else {
-    var head={seq:seq.slice(0,cuts[0].top), start:1, end:cuts[0].top, len:cuts[0].top,
-              left:{enz:null,ov:'',type:'blunt',raw:true},
-              right:{enz:cuts[0].enz, ov:ovSeq(seq,cuts[0]), type:cuts[0].type}};
-    if(head.len>0) frags.push(head);
-    for(i=0;i<cuts.length-1;i++) frags.push(mk(cuts[i],cuts[i+1]));
-    var last=cuts[cuts.length-1];
-    var tail={seq:seq.slice(last.top), start:last.top+1, end:L, len:L-last.top,
-              left:{enz:last.enz, ov:ovSeq(seq,last), type:last.type},
-              right:{enz:null,ov:'',type:'blunt',raw:true}};
-    if(tail.len>0) frags.push(tail);
-  }
-  return {frags:frags, cuts:cuts};
-}
-/* iki uç bağlanır mı? A'nın sağ ucu, B'nin sol ucu */
-function endsFit(right,left){
-  if(!right||!left) return false;
-  if(right.raw||left.raw) return false;
-  if(right.type==='blunt'&&left.type==='blunt') return true;
-  return right.type===left.type && right.ov===left.ov && right.ov.length>0;
-}
-/* parçaları birleştir: sıralı liste -> dairesel ya da lineer ürün */
-function ligate(parts,circular){
-  /* parts: [{seq,left,right,name}] sırayla */
-  var i, out='', warn=[];
-  for(i=0;i<parts.length;i++){
-    out+=parts[i].seq;
-    var nxt=parts[(i+1)%parts.length];
-    if(i<parts.length-1||circular){
-      if(!endsFit(parts[i].right,nxt.left))
-        warn.push((parts[i].name||('#'+(i+1)))+' → '+(nxt.name||('#'+(i+2))));
-    }
-  }
-  return {seq:out, len:out.length, circular:!!circular, bad:warn};
-}
-/* bir parçayı ters çevir (uçlar da yer değiştirir) */
-function flipFrag(f){
-  function fl(e){
-    if(!e) return e;
-    return {enz:e.enz, type:e.type, raw:e.raw,
-            ov:e.ov?rc(e.ov):''};
-  }
-  return {seq:rc(f.seq), len:f.len, name:f.name,
-          left:fl(f.right), right:fl(f.left), flipped:!f.flipped,
-          start:f.start, end:f.end, src:f.src};
-}
-
-/* ---- Gibson / HiFi: uçlardaki örtüşmelerden birleştir ---- */
-function gibson(frags,minOv,circular){
-  minOv=minOv||15;
-  var n=frags.length, used=[], order=[], ovs=[];
-  function overlap(a,b){            /* a'nın 3' ucu ile b'nin 5' ucu */
-    var max=Math.min(80,a.length-1,b.length-1);
-    for(var k=max;k>=minOv;k--)
-      if(a.slice(a.length-k)===b.slice(0,k)) return k;
-    return 0;
-  }
-  /* tüm yönlerde eşleşme ara: her parça düz ya da ters olabilir */
-  var cand=[];
-  for(var i=0;i<n;i++){ cand.push({i:i,rev:false,s:frags[i]}); cand.push({i:i,rev:true,s:rc(frags[i])}); }
-  /* açgözlü zincir: en uzun örtüşmeyi izle */
-  var startIdx=0;
-  var chain=[cand[0]], usedI={0:1};
-  while(chain.length<n){
-    var last=chain[chain.length-1], best=null,bk=0;
-    for(var c=0;c<cand.length;c++){
-      if(usedI[cand[c].i]) continue;
-      var k=overlap(last.s,cand[c].s);
-      if(k>bk){ bk=k; best=cand[c]; }
-    }
-    if(!best) break;
-    chain.push(best); usedI[best.i]=1; ovs.push(bk);
-  }
-  if(chain.length<n) return {ok:false, reason:'overlap', placed:chain.length, total:n};
-  var closeK=circular?overlap(chain[chain.length-1].s,chain[0].s):0;
-  if(circular&&!closeK) return {ok:false, reason:'circle', placed:n, total:n};
-  /* birleştir: örtüşmeleri bir kez yaz */
-  var out=chain[0].s;
-  for(var q=1;q<chain.length;q++) out+=chain[q].s.slice(ovs[q-1]);
-  if(circular&&closeK) out=out.slice(0,out.length-closeK);
-  return {ok:true, seq:out, len:out.length, circular:!!circular,
-          order:chain.map(function(c){return {i:c.i,rev:c.rev};}),
-          seqs:chain.map(function(c){return c.s;}),
-          overlaps:ovs.concat(circular?[closeK]:[])};
-}
+var PE={newSeq:null, res:null, idx:0, pam:'NGG'};
