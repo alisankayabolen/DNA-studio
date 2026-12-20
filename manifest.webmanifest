@@ -1,0 +1,51 @@
+{
+  "name": "DNA Studio",
+  "short_name": "DNA Studio",
+  "description": "Plasmid maps, cloning and primer design in the browser",
+  "id": "./",
+  "start_url": "./index.html",
+  "scope": "./",
+  "display": "standalone",
+  "orientation": "any",
+  "background_color": "#0f1216",
+  "theme_color": "#0f1216",
+  "icons": [
+    {
+      "src": "icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any"
+    },
+    {
+      "src": "icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "maskable"
+    }
+  ],
+  "file_handlers": [
+    {
+      "action": "./index.html",
+      "name": "Sequence file",
+      "accept": {
+        "chemical/seq-na-genbank": [
+          ".gb",
+          ".gbk",
+          ".genbank",
+          ".ape"
+        ],
+        "chemical/seq-na-fasta": [
+          ".fa",
+          ".fasta",
+          ".fna",
+          ".fsa",
+          ".seq"
+        ],
+        "application/octet-stream": [
+          ".dna",
+          ".xdna"
+        ]
+      }
+    }
+  ]
+}

@@ -43,7 +43,16 @@ share an overhang or when a fragment carries extra enzyme sites.
 ## Running it
 
 Open `index.html` in a browser, or serve the folder over HTTP. There is nothing
-to build and no dependencies; everything is in the one file.
+to build and no dependencies to install.
+
+The app is one program split across `dna-01.js` … `dna-13.js`, loaded in order,
+with `style.css` alongside. The split exists only so that no single file is
+awkwardly large; edit the modules, not a bundle. `build-single.sh` concatenates
+them back into one self-contained `dna-single.html` when a single file is what
+you need.
+
+The parts library lives in `parts/`, split the same way and fetched only when
+that panel is opened, so it does not slow the app down.
 
 Served over HTTPS it installs as an app (Chrome and Edge on desktop), which also
 registers it as a handler for `.gb`, `.fasta` and `.dna` files so you can open

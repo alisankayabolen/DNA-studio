@@ -1,0 +1,123 @@
+<!DOCTYPE html>
+<html lang="tr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, maximum-scale=1, user-scalable=no">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="default">
+<meta name="theme-color" content="#0f1216">
+<title>DNA Studio</title>
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="icon" href="icon.svg" type="image/svg+xml">
+<link rel="apple-touch-icon" href="icon.svg">
+
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<noscript><style>header,main,nav,#sheet,#scrim{display:none!important}#nojs{display:flex!important}#dropov{position:fixed;inset:0;z-index:90;background:rgba(10,12,15,.82);
+  display:flex;align-items:center;justify-content:center;opacity:0;transition:opacity .14s;
+  pointer-events:none}
+#dropov.on{opacity:1}
+#dropov>div{border:2px dashed var(--acc);border-radius:18px;padding:30px 40px;text-align:center;
+  background:var(--bg2)}
+#dropov b{display:block;font-size:17px;margin-bottom:5px}
+#dropov span{color:var(--fg2);font-size:12.5px}
+.dropzone{border:1.5px dashed var(--line);border-radius:12px;padding:16px 14px;text-align:center;
+  margin:8px 0 2px;cursor:pointer;background:var(--bg3)}
+.dropzone:active,.dropzone:hover{border-color:var(--acc)}
+.dropzone b{display:block;font-size:13.5px;margin-bottom:3px}
+.dropzone span{color:var(--fg2);font-size:11.5px}
+@media (hover:none){.dropzone b{font-size:13px}}
+</style></noscript>
+<div id="nojs">
+  <h2>Bu pencerede çalışmıyor</h2>
+  <p>Dosya bir <b>önizleme penceresinde</b> açıldı. WhatsApp, Mail ve Dosyalar uygulamasının
+  belge önizlemesi sayfayı gösterir ama içindeki kodu çalıştırmaz, bu yüzden hiçbir şeye dokunulamıyor.</p>
+  <p><b>Safari, Chrome gibi gerçek bir tarayıcıda açın</b> — ya da size gönderilen
+  claude.ai bağlantısını kullanın.</p>
+  <div class="en"><b>This is a preview window.</b> Document previews (WhatsApp, Mail, Files)
+  render the page but do not run its code. Open the file in a real browser such as
+  Safari or Chrome, or use the claude.ai link instead.</div>
+</div>
+
+<header>
+  <div class="hrow">
+    <div class="ttl">
+      <h1 id="hname">DNA Studio</h1>
+      <div class="sub" id="hsub"><span>dosya yüklenmedi</span></div>
+    </div>
+    <button class="iconbtn undo" id="btnundo" title="Geri al" onclick="undo()">↶<i id="undoN"></i></button>
+    <button class="iconbtn" id="btnsearch" title="Ara">⌕</button>
+    <button class="iconbtn" id="btnload" title="Aç">+</button>
+  </div>
+  <div id="tabsbar"></div>
+  <div id="searchbar">
+    <input id="q" placeholder="GAATTC · MVSKGEE · EcoRI" autocapitalize="characters" autocorrect="off" spellcheck="false">
+    <button class="sbtn" id="qprev">‹</button><button class="sbtn" id="qnext">›</button>
+  </div>
+  <div id="qmode">
+    <button data-m="auto" class="on">Oto</button>
+    <button data-m="dna">DNA</button>
+    <button data-m="prot">Protein</button>
+    <button data-m="enz">Enzim</button>
+    <span id="qinfo"></span>
+  </div>
+</header>
+
+<main>
+  <section class="pane on" id="p-map">
+    <div class="seg" id="mapseg">
+      <button class="on" data-v="circ">Dairesel</button>
+      <button data-v="lin">Lineer</button>
+    </div>
+    <div id="mapwrap"></div>
+  </section>
+
+  <section class="pane" id="p-feat"></section>
+
+  <section class="pane" id="p-seq">
+    <div id="seqhead"><span id="seqstat"></span><span id="seqpos"></span></div>
+    <div id="seqbody"><div id="seqscroll"><div id="seqrows"></div><div id="selovl"><div id="selrects"></div><div class="grip a" id="gripA" data-g="a"><i></i></div><div class="grip b" id="gripB" data-g="b"><i></i></div></div></div></div>
+  </section>
+
+  <section class="pane" id="p-prim"></section>
+  <section class="pane" id="p-grna"></section>
+  <section class="pane" id="p-enz"></section>
+
+  <div id="selbar">
+    <div id="selinfo"></div>
+    <div id="selacts"></div>
+  </div>
+</main>
+
+<nav id="tabs">
+  <button class="on" data-p="map"><span class="gl">◎</span>Harita</button>
+  <button data-p="feat"><span class="gl">▤</span>Feature</button>
+  <button data-p="seq"><span class="gl">⋯</span>Dizi</button>
+  <button data-p="prim"><span class="gl">⇥</span>Primer</button>
+  <button data-p="grna"><span class="gl">⟡</span>gRNA</button>
+  <button data-p="enz"><span class="gl">✂</span>Enzim</button>
+</nav>
+
+<div id="scrim"></div>
+<div id="sheet">
+  <div class="grabwrap"><button id="sheetback" aria-label="Geri">‹</button><div class="grab"></div><button id="sheetclose" aria-label="Kapat">✕</button></div>
+  <div id="sheetbody"></div>
+</div>
+<input type="file" id="fileinput" multiple accept=".gb,.gbk,.genbank,.ape,.fa,.fasta,.fna,.fsa,.seq,.dna,.xdna,.txt">
+
+<script src="dna-01.js"></script>
+<script src="dna-02.js"></script>
+<script src="dna-03.js"></script>
+<script src="dna-04.js"></script>
+<script src="dna-05.js"></script>
+<script src="dna-06.js"></script>
+<script src="dna-07.js"></script>
+<script src="dna-08.js"></script>
+<script src="dna-09.js"></script>
+<script src="dna-10.js"></script>
+<script src="dna-11.js"></script>
+<script src="dna-12.js"></script>
+<script src="dna-13.js"></script>
+</body>
+</html>
