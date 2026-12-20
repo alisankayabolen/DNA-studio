@@ -1,1151 +1,1055 @@
-
-
-/* Uzantıya değil, dosyanın kendisine bakar: SnapGene .dna aslında ikili bir
-   biçim, ama bazı araçlar (ApE gibi) .dna adıyla düz metin de yazıyor. */
-function sniffAndParse(buf,fname){
-  var u8=new Uint8Array(buf);
-  if(!u8.length) throw new Error(T('Dosya boş.'));
-  /* SnapGene ikili başlığı: 0x09, 4 bayt uzunluk, sonra "SnapGene" */
-  if(u8[0]===0x09&&u8.length>18){
-    var tag='';
-    for(var i=5;i<13&&i<u8.length;i++) tag+=String.fromCharCode(u8[i]);
-    if(tag==='SnapGene'){
-      var o=parseSnapGene(buf);
-      if(o.name==='SnapGene') o.name=String(fname||'').replace(/\.dna$/i,'');
-      return o;
-    }
-  }
-  /* ikili değilse metin olarak dene */
-  var txt='';
-  try{ txt=new TextDecoder('utf-8',{fatal:false}).decode(u8); }
-  catch(e){ txt=String.fromCharCode.apply(null,u8.subarray(0,200000)); }
-  /* ikili çöp mü? */
-  var ctrl=0,lim=Math.min(txt.length,4000);
-  for(var k=0;k<lim;k++){ var c=txt.charCodeAt(k);
-    if(c===0||(c<9)||(c>13&&c<32)) ctrl++; }
-  if(lim&&ctrl/lim>0.05){
-    if(/\.dna$/i.test(fname||''))
-      throw new Error(T('SnapGene dosyası okunamadı — SnapGene\'de File → Export → GenBank (.gb) ile dışa aktarıp deneyin.'));
-    throw new Error(T('İkili bir dosya gibi görünüyor.'));
-  }
-  if(/^LOCUS/m.test(txt)) return parseGenBank(txt);
-  if(/^>/m.test(txt)) return parseFasta(txt);
-  var seq=cleanSeq(txt);
-  if(seq.length<10) throw new Error(T('İçinde tanınan bir dizi yok.'));
-  if(!/^[ACGTUNRYSWKMBDHV]+$/.test(seq)) throw new Error(T('İçinde tanınan bir dizi yok.'));
-  return {name:fname,seq:seq.replace(/U/g,'T'),circular:false,features:[],source:'Ham dizi'};
-}
-
-
-/* ===================== Geçmiş (history) =====================
-   Her belge kendi değişim kaydını taşır: nereden geldiği, dizi ve feature
-   düzenlemeleri, klonlama. Kayıt belgeyle birlikte saklanır, sekme değişiminde
-   ve yeniden açıldığında korunur.                                            */
-function hist(w,d){
-  if(!P) return;
-  if(!P.hist) P.hist=[];
-  P.hist.push({t:Date.now(), w:w, d:d||''});
-  if(P.hist.length>300) P.hist.shift();
-}
-function histAgo(ms){
-  var s=Math.round((Date.now()-ms)/1000);
-  if(s<60) return T('az önce');
-  if(s<3600) return Math.round(s/60)+' '+T('dk önce');
-  if(s<86400) return Math.round(s/3600)+' '+T('saat önce');
-  var d=Math.round(s/86400);
-  return d+' '+T('gün önce');
-}
-function histStamp(ms){
-  var d=new Date(ms), p=function(n){return (n<10?'0':'')+n;};
-  return d.getFullYear()+'-'+p(d.getMonth()+1)+'-'+p(d.getDate())+' '+p(d.getHours())+':'+p(d.getMinutes());
-}
-function showHistory(){
-  navTo('showHistory',[]);
-  if(!P){ sheetError(T('Önce bir dizi açın.')); return; }
-  var H=(P.hist||[]).slice().reverse();
-  var h='<h2>'+T('Geçmiş')+'</h2>';
-  h+='<div class="kv"><span class="k">'+T('Dosya')+'</span><span class="v">'+esc(trunc(P.name,26))+'</span></div>';
-  h+='<div class="kv"><span class="k">'+T('Kaynak')+'</span><span class="v">'+esc(P.source||T('bilinmiyor'))+'</span></div>';
-  h+='<div class="kv"><span class="k">'+T('Şu an')+'</span><span class="v">'+num(P.len)+' bp · '+
-     (P.circular?T('dairesel'):T('lineer'))+' · '+P.features.length+' feature</span></div>';
-  if(!H.length){
-    h+='<div class="empty">'+T('Bu dosyada henüz kayıtlı değişiklik yok. Buradan sonra yaptığınız her düzenleme listelenir.')+'</div>';
-    openSheet(h); return;
-  }
-  h+='<div class="kv"><span class="k">'+T('Kayıt')+'</span><span class="v">'+H.length+' '+T('adım')+'</span></div>';
-  var lastDay='';
-  for(var i=0;i<H.length;i++){
-    var e=H[i], day=histStamp(e.t).slice(0,10);
-    if(day!==lastDay){ lastDay=day; h+='<div class="tierhd">'+day+'</div>'; }
-    h+='<div class="hisrow"><div class="ht"><b>'+esc(e.w)+'</b>'+
-       '<em>'+histStamp(e.t).slice(11)+' · '+histAgo(e.t)+'</em></div>'+
-       (e.d?'<span>'+esc(e.d)+'</span>':'')+'</div>';
-  }
-  h+='<button class="btn sec" onclick="copyHist(this)">'+T('Geçmişi kopyala')+'</button>';
-  openSheet(h);
-}
-function copyHist(btn){
-  var t=P.name+'\n'+(P.source||'')+'\n\n';
-  (P.hist||[]).forEach(function(e){
-    t+=histStamp(e.t)+'\t'+e.w+(e.d?'\t'+e.d:'')+'\n';
-  });
-  copy(t,btn,T('Kopyalandı ✓'));
-}
-
-/* ==================================================================
-   DÜZENLEME
-   ================================================================== */
-function snapshot(){
-  UNDO.push({seq:P.seq,features:JSON.parse(JSON.stringify(P.features)),
-             circular:P.circular,name:P.name});
-  if(UNDO.length>25)UNDO.shift();
-  syncUndo();
-}
-/* geri al düğmesi: yapılacak bir şey yoksa görünmüyor */
-function syncUndo(){
-  var b=document.getElementById('btnundo'); if(!b) return;
-  var n=UNDO.length;
-  b.classList.toggle('on',n>0);   /* style.display='' CSS'teki none'a düşüyor */
-  b.title=T('Geri al')+(n?' ('+n+')':'');
-  var i=document.getElementById('undoN');
-  if(i) i.textContent=n>1?String(n):'';
-}
-function undo(){
-  if(!UNDO.length)return false;
-  var u=UNDO.pop();
-  P.seq=u.seq; P.len=u.seq.length; P.features=u.features; P.circular=u.circular;
-  if(u.name) P.name=u.name;
-  P._uniq=undefined; SEL=null; hits=[]; hitIdx=-1;
-  if(linView.n>P.len)linView.n=P.len;
-  hist(T('Geri alındı'), num(P.len)+' bp · '+P.features.length+' feature');
-  renderAll(); save(); setSelBar(); syncUndo(); return true;
-}
-/* [a,b) aralığını repl ile değiştir (0-tabanlı) */
-function editSeq(a,b,repl){
-  snapshot();
-  repl=cleanSeq(repl||'');
-  var delta=repl.length-(b-a);
-  var oldS=P.seq.slice(a,b);
-  hist(repl.length&&(b>a)?T('Dizi değiştirildi'):(repl.length?T('Dizi eklendi'):T('Dizi silindi')),
-       (b>a?num(a+1)+'–'+num(b)+' ('+num(b-a)+' bp'+(b-a<=12?': '+oldS:'')+')':num(a+1))+
-       (repl.length?' → '+num(repl.length)+' bp'+(repl.length<=12?': '+repl:''):'')+
-       ' · '+(delta>0?'+':'')+num(delta)+' bp');
-  P.seq=P.seq.slice(0,a)+repl+P.seq.slice(b);
-  P.len=P.seq.length;
-  var out=[];
-  for(var i=0;i<P.features.length;i++){
-    var f=P.features[i],s=f.start-1,e=f.end;      /* 0-tabanlı [s,e) */
-    if(e<=a){ out.push(f); continue; }            /* tamamen önce */
-    if(s>=b){ f.start+=delta; f.end+=delta; f.parts=[[f.start,f.end]]; out.push(f); continue; }
-    if(s>=a&&e<=b){ continue; }                   /* silinen bölgenin içinde — düşer */
-    /* kısmi örtüşme: düzenleme noktasının dışında kalan parça yaşar */
-    var ns=(s<a)?s:a, ne=(e>b)?e+delta:a;
-    if(ne<=ns) continue;
-    var oldLen=e-s;
-    f.start=ns+1; f.end=ne; f.parts=[[f.start,f.end]];
-    f.qual=f.qual||{};
-    f.qual.note=(f.qual.note?f.qual.note+' ':'')+
-      ((ne-ns)<oldLen?'[düzenleme sonrası kırpıldı]':'[düzenlemeyle uzadı]');
-    f._codons=null;
-    out.push(f);}
-  P.features=out; P._uniq=undefined;
-  SEL=repl.length?{a:a,b:a+repl.length}:null;
-  if(linView.n>P.len)linView.n=P.len;
-  if(linView.c>P.len)linView.c=P.len/2;
-  hits=[];hitIdx=-1;
-  renderAll(); save(); setSelBar();
-}
-function addFeature(name,type,strand,a,b,note){
-  snapshot();
-  P.features.push({name:name,type:type,start:a+1,end:b,strand:strand,
-    parts:[[a+1,b]],qual:note?{note:note}:{},origin:'user'});
-  P.features.sort(function(x,y){return x.start-y.start;});
-  P.autoAnnotated=false;
-  hist(T('Feature eklendi'), name+' · '+type+' · '+num(a+1)+'–'+num(b)+
-       ' ('+num(b-a)+' bp, '+(strand<0?'−':'+')+')');
-  renderAll(); save();
-}
-function deleteFeature(idx){
-  snapshot();
-  var f=P.features[idx]||{};
-  hist(T('Feature silindi'), (f.name||'?')+' · '+(f.type||'')+' · '+num(f.start)+'–'+num(f.end));
-  P.features.splice(idx,1); selected=null;
-  renderAll(); save(); closeSheet();
-}
-
-/* ==================================================================
-   ARAMA — DNA / protein / enzim
-   ================================================================== */
-function detectMode(q){
-  if(ENZLOWER[q.toLowerCase()]) return 'enz';
-  if(/^[ACGTRYSWKMBDHVNU]+$/i.test(q)) return 'dna';
-  if(/^[ACDEFGHIKLMNPQRSTVWY*]+$/i.test(q)&&q.length>=3) return 'prot';
-  return 'dna';
-}
-function dnaHits(pat){
-  var out=[],L=P.len;
-  var hay=P.circular?P.seq+P.seq.slice(0,Math.min(pat.length-1,L)):P.seq;
-  function scan(p,st){
-    if(!p)return;
-    var re=new RegExp(iupacRe(p),'g'),m;
-    while((m=re.exec(hay))!==null){ if(m.index<L)out.push({s:m.index,e:m.index+p.length,st:st});
-      re.lastIndex=m.index+1;}}
-  scan(pat,1);
-  var r=rc(pat); if(r!==pat) scan(r,-1);
-  return out;
-}
-function protHits(pep){
-  var out=[],L=P.len;
-  var dbl=P.circular?P.seq+P.seq.slice(0,Math.min(3*pep.length,L)):P.seq;
-  for(var strand=0;strand<2;strand++){
-    var s=strand===0?dbl:rc(dbl);
-    for(var f=0;f<3;f++){
-      var prot=translate(s.slice(f)),i=prot.indexOf(pep);
-      while(i!==-1){
-        var st0=f+i*3,en0=st0+pep.length*3,a,b;
-        if(strand===0){a=st0;b=en0;}else{a=s.length-en0;b=s.length-st0;}
-        if(a<L&&a>=0)out.push({s:a,e:b,st:strand===0?1:-1});
-        i=prot.indexOf(pep,i+1);}}}
-  out.sort(function(x,y){return x.s-y.s;});
-  return out;
-}
-function doSearch(){
-  var raw=document.getElementById('q').value.trim();
-  hits=[];hitIdx=-1;
-  var info=document.getElementById('qinfo');
-  if(!raw||!P){ info.textContent=''; renderAll(); return; }
-  var mode=qMode==='auto'?detectMode(raw):qMode,desc='';
-  try{
-    if(mode==='enz'){
-      var nm=ENZLOWER[raw.toLowerCase()];
-      if(!nm){ info.textContent='"'+raw+'" tanınan bir enzim değil'; renderAll(); return; }
-      hits=dnaHits(ENZ[nm]); desc=nm+' · '+ENZ[nm];
-    } else if(mode==='prot'){
-      var pep=raw.toUpperCase().replace(/[^A-Z*]/g,'');
-      hits=protHits(pep); desc='protein · '+pep.length+' aa';
-    } else {
-      var pat=raw.toUpperCase().replace(/[^ACGTRYSWKMBDHVNU]/g,'').replace(/U/g,'T');
-      if(pat.length<3){ info.textContent='en az 3 baz'; renderAll(); return; }
-      hits=dnaHits(pat); desc='DNA · '+pat.length+' bp · iki iplik';
-    }
-  }catch(e){ info.textContent='arama hatası'; }
-  hits.sort(function(x,y){return x.s-y.s;});
-  info.textContent=desc+' → '+hits.length+' eşleşme';
-  if(hits.length)hitIdx=0;
-  renderAll();
-  if(hitIdx>=0) gotoPos(hits[0].s);
-}
-function stepHit(d){
-  if(!hits.length)return;
-  hitIdx=(hitIdx+d+hits.length)%hits.length;
-  document.getElementById('qinfo').textContent=
-    (hitIdx+1)+' / '+hits.length+' · '+num(hits[hitIdx].s+1)+'–'+num(hits[hitIdx].e);
-  gotoPos(hits[hitIdx].s); renderAll();
-}
-function gotoPos(p0){
-  if(curPane()==='seq') scrollSeqTo(p0);
-  else if(curPane()==='map'){
-    if(mapMode==='lin') linView.c=p0+1; else cirView.bp=p0+1;
-    renderMap();
-  } else { setTab('seq'); setTimeout(function(){scrollSeqTo(p0);},80); }
-}
-
-/* ==================================================================
-   DİZİ GÖRÜNÜMÜ  (çift iplik + feature + aminoasit)
-   ================================================================== */
-var BPL=40, CHW=7.8, NUMW=42;
-var STRAND_H=17, AA_H=23, FTR_H=15, ROW_PAD=10;
-var rowsMeta=null, seqTotal=0;
-
-function measureChar(){
-  var d=document.createElement('div');
-  d.className='strands'; d.style.position='absolute'; d.style.visibility='hidden';
-  d.textContent='ACGT'.repeat(25);
-  document.body.appendChild(d);
-  var w=d.getBoundingClientRect().width/100;
-  d.remove();
-  if(w>2) CHW=w;
-  var cw=document.getElementById('p-seq').clientWidth||window.innerWidth||393;
-  var avail=cw-NUMW-20;
-  var n=Math.floor(avail/CHW);
-  if(!isFinite(n)||n<10) n=40;
-  BPL=Math.max(10,Math.floor(n/10)*10);
-}
-
-/* bir feature'ın kodon listesi: [{a,b,aa,i}] 1-tabanlı, a..b (3 baz) */
-function codonsOf(f){
-  if(f._codons&&f._cseq===P.seq) return f._codons;
-  var out=[],s=f.start,e=f.end,n=Math.floor((e-s+1)/3),i;
-  var sub=P.seq.slice(s-1,e), prot=translate(f.strand===-1?rc(sub):sub);
-  for(i=0;i<n;i++){
-    var a,b;
-    if(f.strand===1){ a=s+3*i; b=a+2; } else { b=e-3*i; a=b-2; }
-    out.push({a:a,b:b,aa:prot[i]||'X',i:i});
-  }
-  f._codons=out; f._cseq=P.seq;
-  return out;
-}
-function isCoding(f){ return f.type==='CDS'||f.type==='ORF'||f.type==='gene'; }
-
-function buildRows(){
-  measureChar();
-  var L=P.len, rows=[], top=0;
-  var coding=[], other=[];
-  for(var i=0;i<P.features.length;i++)
-    (isCoding(P.features[i])?coding:other).push(P.features[i]);
-  for(var st=0;st<L;st+=BPL){
-    var en=Math.min(st+BPL,L);                       /* 0-tabanlı [st,en) */
-    var aas=[], fts=[];
-    for(var c=0;c<coding.length;c++){
-      var f=coding[c];
-      if(f.start-1<en&&f.end>st) aas.push(f);
-    }
-    for(var o=0;o<other.length;o++){
-      var g=other[o];
-      if(g.start-1<en&&g.end>st) fts.push(g);
-    }
-    /* kodlayanlar da feature şeridinde görünsün */
-    var bars=aas.concat(fts);
-    var lanes=[];
-    for(var b=0;b<bars.length;b++){
-      var bb=bars[b], placed=false;
-      for(var l=0;l<lanes.length;l++){
-        var ok=true;
-        for(var z=0;z<lanes[l].length;z++){
-          var o2=lanes[l][z];
-          if(bb.start-1<o2.end&&bb.end>o2.start-1){ok=false;break;}}
-        if(ok){lanes[l].push(bb);placed=true;break;}}
-      if(!placed)lanes.push([bb]);}
-    var h=STRAND_H*2+aas.length*AA_H+lanes.length*FTR_H+ROW_PAD;
-    rows.push({s:st,e:en,top:top,h:h,aas:aas,lanes:lanes});
-    top+=h;}
-  rowsMeta=rows; seqTotal=top;
-  return rows;
-}
-
-function rowHTML(r){
-  var L=P.len, w=(r.e-r.s);
-  var top=P.seq.slice(r.s,r.e);
-  var bot='',i;
-  for(i=0;i<top.length;i++) bot+=comp(top[i]);
-  var h='<div class="srow" style="top:'+r.top+'px;height:'+r.h+'px">';
-  h+='<div class="snum">'+num(r.s+1)+'</div><div class="cols">';
-  /* arka plan: feature renkleri + seçim + arama */
-  h+='<div class="bg" style="width:'+(w*CHW)+'px">';
-  var all=r.aas.concat([]);
-  for(i=0;i<r.lanes.length;i++) for(var j=0;j<r.lanes[i].length;j++){
-    var f=r.lanes[i][j];
-    if(all.indexOf(f)===-1) all.push(f);}
-  for(i=0;i<all.length;i++){
-    var f2=all[i];
-    var a=Math.max(r.s,f2.start-1), b=Math.min(r.e,f2.end);
-    if(b<=a)continue;
-    h+='<div class="bgf" style="left:'+((a-r.s)*CHW)+'px;width:'+((b-a)*CHW)+'px;background:'+
-       hexA(colFor(f2),.17)+'"></div>';}
-  for(i=0;i<hits.length;i++){
-    var ha=Math.max(r.s,hits[i].s), hb=Math.min(r.e,hits[i].e);
-    if(hb>ha) h+='<div class="bgh'+(i===hitIdx?' cur':'')+'" style="left:'+((ha-r.s)*CHW)+
-      'px;width:'+((hb-ha)*CHW)+'px"></div>';}
-  h+='</div>';
-  h+='<div class="strands"><div class="top">'+top+'</div><div class="bot">'+bot+'</div></div>';
-  /* aminoasit şeritleri */
-  for(i=0;i<r.aas.length;i++){
-    var cf=r.aas[i], cods=codonsOf(cf), s2='';
-    for(var k=0;k<cods.length;k++){
-      var cd=cods[k];
-      if(cd.b-1<r.s||cd.a-1>=r.e)continue;
-      var left=(cd.a-1-r.s)*CHW;
-      var cls=cd.aa==='M'?' class="met"':(cd.aa==='*'?' class="stp"':'');
-      s2+='<span'+cls+' data-cod="'+(cd.a-1)+'-'+cd.b+'" style="left:'+left+'px;width:'+
-          (3*CHW)+'px">'+cd.aa+'</span>';
-      /* her 10. kalıntı ve ilk kalıntı numaralansın */
-      if(k===0||(cd.i+1)%10===0)
-        s2+='<span class="aan" style="left:'+(left-6)+'px;width:'+(3*CHW+12)+'px">'+(cd.i+1)+'</span>';}
-    h+='<div class="aat" title="'+esc(cf.name)+'">'+s2+'</div>';}
-  /* feature çubukları */
-  for(i=0;i<r.lanes.length;i++){
-    var s3='';
-    for(var m=0;m<r.lanes[i].length;m++){
-      var g=r.lanes[i][m];
-      var ga=Math.max(r.s,g.start-1), gb=Math.min(r.e,g.end);
-      if(gb<=ga)continue;
-      var px=(gb-ga)*CHW, lbl='';
-      if(px>34){
-        var arrow=g.strand===-1?'◂ ':'';
-        var arrow2=g.strand===-1?'':' ▸';
-        lbl=esc(trunc(arrow+g.name+arrow2,Math.floor(px/5.6)));}
-      var pcls=(g.type==='primer_bind')?(g.strand===-1?' pf r':' pf'):'';
-      s3+='<b class="'+pcls.trim()+'" data-i="'+P.features.indexOf(g)+'" style="left:'+((ga-r.s)*CHW)+
-          'px;width:'+px+'px;background:'+colFor(g)+'">'+lbl+'</b>';}
-    h+='<div class="ftr">'+s3+'</div>';}
-  return h+'</div></div>';
-}
-
-var seqWinA=-1, seqWinB=-1;
-var rowNodes={};          /* satır indeksi -> DOM düğümü */
-var pinRow=-1;            /* sürükleme süresince silinmeyecek satır */
-var rowTpl=document.createElement('div');
-
-/* Satırları artan/azalan biçimde günceller: var olan düğümlere dokunmaz.
-   Jestin başladığı satır (pinRow) pencere dışına çıksa da silinmez — yoksa
-   iOS'ta dokunma olayları kopar ve kaydırma engellenemez. */
-function renderSeqWindow(force){
-  if(!P||!rowsMeta)return;
-  var pane=document.getElementById('p-seq'), host=document.getElementById('seqrows');
-  if(!host)return;
-  var top=pane.scrollTop-240, bot=pane.scrollTop+pane.clientHeight+340;
-  var lo=0,hi=rowsMeta.length-1,mid;
-  while(lo<hi){ mid=(lo+hi)>>1; if(rowsMeta[mid].top+rowsMeta[mid].h<top)lo=mid+1; else hi=mid; }
-  var a=lo;
-  hi=rowsMeta.length-1;
-  while(hi>a&&rowsMeta[hi].top>bot) hi--;
-  var b=Math.min(rowsMeta.length-1,hi+1);
-  if(force){ host.innerHTML=''; rowNodes={}; }
-  else if(a===seqWinA&&b===seqWinB&&Object.keys(rowNodes).length){ drawSelOverlay(); return; }
-  seqWinA=a; seqWinB=b;
-  var k,i;
-  for(k in rowNodes){
-    i=+k;
-    if((i<a||i>b)&&i!==pinRow){ if(rowNodes[k].parentNode)rowNodes[k].parentNode.removeChild(rowNodes[k]);
-      delete rowNodes[k]; }
-  }
-  for(i=a;i<=b;i++){
-    if(rowNodes[i])continue;
-    rowTpl.innerHTML=rowHTML(rowsMeta[i]);
-    var node=rowTpl.firstChild;
-    host.appendChild(node);
-    rowNodes[i]=node;
-  }
-  drawSelOverlay();
-}
-
-/* Seçim/imleç katmanı. Dikdörtgenler yenilenir; tutamaçlar kalıcı düğümdür,
-   sadece konumları güncellenir — böylece sürüklerken parmağın altındaki düğüm ölmez. */
-function drawSelOverlay(){
-  var box=document.getElementById('selrects');
-  var gA=document.getElementById('gripA'), gB=document.getElementById('gripB');
-  if(!box||!rowsMeta)return;
-  var h='',i,k;
-  var a0=Math.max(0,seqWinA-1), b0=Math.min(rowsMeta.length-1,seqWinB+1);
-  if(SEL&&SEL.b>SEL.a){
-    for(i=a0;i<=b0;i++){
-      var r=rowsMeta[i];
-      var sa=Math.max(r.s,SEL.a), sb=Math.min(r.e,SEL.b);
-      if(sb<=sa)continue;
-      h+='<div class="osel" style="top:'+r.top+'px;left:'+(NUMW+(sa-r.s)*CHW)+'px;width:'+
-         ((sb-sa)*CHW)+'px"></div>';
-      /* seçimin içinde tam kalan kodonlar aminoasit şeridinde de vurgulansın */
-      for(k=0;k<r.aas.length;k++){
-        var cods=codonsOf(r.aas[k]), run=null;
-        var ty=r.top+2*STRAND_H+k*AA_H;
-        for(var q=0;q<cods.length;q++){
-          var cd=cods[q];
-          var inSel=(cd.a-1>=SEL.a&&cd.b<=SEL.b);
-          var inRow=(cd.b-1>=r.s&&cd.a-1<r.e);
-          if(inSel&&inRow){
-            var x1=Math.max(r.s,cd.a-1), x2=Math.min(r.e,cd.b);
-            if(run&&Math.abs(run.x2-x1)<0.001) run.x2=x2;
-            else { if(run) h+=aaRect(run,r,ty); run={x1:x1,x2:x2}; }
-          } else if(run){ h+=aaRect(run,r,ty); run=null; }
-        }
-        if(run) h+=aaRect(run,r,ty);
-      }
-    }
-  } else if(CARET!==null&&CARET!==undefined){
-    var ri=Math.min(rowsMeta.length-1,Math.floor(Math.max(0,CARET-(CARET>0?1:0))/BPL));
-    var rc2=rowsMeta[ri];
-    if(rc2) h+='<div class="ocar" style="top:'+rc2.top+'px;left:'+
-      (NUMW+(CARET-rc2.s)*CHW-1)+'px"></div>';
-  }
-  box.innerHTML=h;
-  placeGrip(gA, SEL?SEL.a:null);
-  placeGrip(gB, SEL?SEL.b-1:null, 1);
-}
-function aaRect(run,r,ty){
-  return '<div class="oaa" style="top:'+ty+'px;height:'+(AA_H-1)+'px;left:'+
-    (NUMW+(run.x1-r.s)*CHW)+'px;width:'+((run.x2-run.x1)*CHW)+'px"></div>';
-}
-function placeGrip(g,base,atEnd){
-  if(!g)return;
-  if(base===null||base===undefined||!rowsMeta||!rowsMeta.length){ g.classList.remove('on'); return; }
-  var r=rowsMeta[Math.min(rowsMeta.length-1,Math.floor(base/BPL))];
-  if(!r){ g.classList.remove('on'); return; }
-  g.style.top=r.top+'px';
-  g.style.left=(NUMW+((atEnd?base+1:base)-r.s)*CHW)+'px';
-  g.classList.add('on');
-}
-
-function renderSeq(){
-  var pane=document.getElementById('p-seq');
-  if(!P){ pane.innerHTML='<div class="empty">Henüz dosya açılmadı.</div>'; return; }
-  var gc=0,i;
-  for(i=0;i<P.seq.length;i++){var c=P.seq[i]; if(c==='G'||c==='C')gc++;}
-  document.getElementById('seqstat').textContent=
-    num(P.len)+' bp · '+gcL(((gc/P.len)*100).toFixed(1))+' · '+BPL+T(' bp/satır');
-  document.getElementById('seqpos').textContent=
-    hits.length?(hitIdx+1)+'/'+hits.length+T(' eşleşme'):T('dokun & sürükle = seç');
-  buildRows();
-  document.getElementById('seqscroll').style.height=seqTotal+'px';
-  seqWinA=-1; renderSeqWindow(true);
-}
-function scrollSeqTo(p0){
-  if(!rowsMeta)return;
-  var r=rowsMeta[Math.min(rowsMeta.length-1,Math.floor(p0/BPL))];
-  var pane=document.getElementById('p-seq');
-  pane.scrollTop=Math.max(0,r.top-pane.clientHeight/2+40);
-  renderSeqWindow(true);
-}
-function hexA(hex,a){
-  hex=String(hex).replace('#','');
-  if(hex.length===3)hex=hex[0]+hex[0]+hex[1]+hex[1]+hex[2]+hex[2];
-  if(hex.length<6)return 'rgba(140,150,160,'+a+')';
-  return 'rgba('+parseInt(hex.substr(0,2),16)+','+parseInt(hex.substr(2,2),16)+','+
-         parseInt(hex.substr(4,2),16)+','+a+')';
-}
-
-/* ---- dizide seçim ---- */
-/* Koordinatı doğrudan #seqscroll'a göre hesapla: elementFromPoint'e ve
-   kardeş sırasına bağlı değil, kaydırma sırasında da doğru kalır. */
-function baseAtXY(px,py,clamp){
-  if(!rowsMeta||!rowsMeta.length)return null;
-  var sc=document.getElementById('seqscroll'); if(!sc)return null;
-  var sr=sc.getBoundingClientRect();
-  var y=py-sr.top;
-  if(y<0){ if(!clamp)return null; y=0; }
-  if(y>seqTotal){ if(!clamp)return null; y=seqTotal-1; }
-  var lo=0,hi=rowsMeta.length-1,mid;
-  while(lo<hi){ mid=(lo+hi+1)>>1; if(rowsMeta[mid].top<=y)lo=mid; else hi=mid-1; }
-  var r=rowsMeta[lo];
-  var off=Math.floor((px-sr.left-NUMW)/CHW);
-  if(clamp){
-    /* satır sonunu aşan sürükleme sonraki satıra devam etsin */
-    var bb=r.s+off;
-    return Math.max(0,Math.min(P.len-1,bb));
-  }
-  if(off<0)off=0;
-  return Math.max(r.s,Math.min(r.e-1,r.s+off));
-}
-/* bir bazın içinde bulunduğu kodon (varsa) */
-function codonAt(base){
-  if(!rowsMeta)return null;
-  var r=rowsMeta[Math.min(rowsMeta.length-1,Math.floor(base/BPL))];
-  if(!r)return null;
-  for(var i=0;i<r.aas.length;i++){
-    var cods=codonsOf(r.aas[i]);
-    for(var k=0;k<cods.length;k++)
-      if(base>=cods[k].a-1&&base<cods[k].b) return {a:cods[k].a-1,b:cods[k].b};
-  }
-  return null;
-}
-/* iki baz arasındaki sınır (imleç için) */
-function boundaryAtXY(px,py){
-  var b=baseAtXY(px,py,true); if(b===null)return null;
-  var sc=document.getElementById('seqscroll'); var sr=sc.getBoundingClientRect();
-  var frac=((px-sr.left-NUMW)/CHW)-Math.floor((px-sr.left-NUMW)/CHW);
-  return Math.max(0,Math.min(P.len, b+(frac>0.5?1:0)));
-}
-/* hafif güncelleme: satır DOM'una dokunmaz */
-function setSelLive(a,b){
-  SEL=(b>a)?{a:a,b:b}:null; CARET=null;
-  drawSelOverlay(); selInfoOnly();
-}
-function setSel(a,b){ setSelLive(a,b); setSelBar(); }
-function setCaret(i){
-  CARET=i; SEL=null;
-  drawSelOverlay(); setSelBar();
-}
-function clearSel(){ SEL=null; CARET=null; drawSelOverlay(); setSelBar(); }
-
-(function(){
-  var body=document.getElementById('seqbody'), pane=document.getElementById('p-seq');
-  var G={id:null,anchor:null,mode:null,lp:null,sx:0,sy:0,moved:false,tgt:null,x:0,y:0};
-  var edge=null;
-  var hasPtr=!!window.PointerEvent;
-
-  function up(el,cls){ while(el&&el!==body){ if(el.classList&&el.classList.contains(cls))return el;
-                       el=el.parentElement; } return null; }
-  function featOf(el){ while(el&&el!==body){ if(el.dataset&&el.dataset.i!==undefined)return el;
-                       el=el.parentElement; } return null; }
-  function vib(){ if(navigator.vibrate){try{navigator.vibrate(11);}catch(_){}} }
-
-  function engage(){
-    G.mode='sel'; pane.classList.add('selecting');
-    if(G.anchor!==null&&rowsMeta) pinRow=Math.min(rowsMeta.length-1,Math.floor(G.anchor/BPL));
-    /* Pointer capture: olaylar bundan sonra #seqbody'ye gider. Satırlar yeniden
-       çizilse de (kenar kaydırması) jest kopmaz — asıl sorun buydu. */
-    if(hasPtr&&G.id!==null){ try{ body.setPointerCapture(G.id); }catch(e){} }
-  }
-  function release(){
-    stopEdge(); pinRow=-1;
-    if(hasPtr&&G.id!==null){ try{ body.releasePointerCapture(G.id); }catch(e){} }
-    G.mode=null; G.anchor=null; G.id=null;
-    pane.classList.remove('selecting');
-    if(SEL) setSelBar();
-  }
-  function applyTo(x,y){
-    if(G.anchor===null)return;
-    var b=baseAtXY(x,y,true);
-    if(b===null)return;
-    setSelLive(Math.min(G.anchor,b),Math.max(G.anchor,b)+1);
-  }
-  /* kenarda parmak dursa bile kaydırma sürsün */
-  function stopEdge(){ if(edge){clearInterval(edge);edge=null;} }
-  function tickEdge(){
-    var pr=pane.getBoundingClientRect(), d=0;
-    if(G.y<pr.top+86) d=-Math.max(6,Math.round((pr.top+86-G.y)/3));
-    else if(G.y>pr.bottom-86) d=Math.max(6,Math.round((G.y-(pr.bottom-86))/3));
-    if(!d||G.mode!=='sel'){ stopEdge(); return; }
-    var before=pane.scrollTop;
-    pane.scrollTop=Math.max(0,Math.min(pane.scrollHeight,pane.scrollTop+d));
-    if(pane.scrollTop===before){ return; }
-    renderSeqWindow(false);
-    applyTo(G.x,G.y);
-  }
-  function maybeEdge(){
-    var pr=pane.getBoundingClientRect();
-    if(G.y<pr.top+86||G.y>pr.bottom-86){ if(!edge) edge=setInterval(tickEdge,24); }
-    else stopEdge();
-  }
-
-  function onDown(x,y,tgt,pid,isMouse){
-    clearTimeout(G.lp); stopEdge();
-    G.id=(pid===undefined?null:pid); G.sx=x; G.sy=y; G.x=x; G.y=y;
-    G.moved=false; G.tgt=tgt;
-    var g=up(tgt,'grip');
-    if(g&&SEL){ G.anchor=(g.dataset.g==='a')?SEL.b-1:SEL.a; engage(); return true; }
-    G.anchor=baseAtXY(x,y,false);
-    if(isMouse){ return false; }          /* fare: basılı tutmaya gerek yok, hareketle başlar */
-    G.lp=setTimeout(function(){
-      if(G.moved||G.anchor===null)return;
-      var fb=featOf(G.tgt);
-      if(fb){ var f=P.features[+fb.dataset.i];
-        if(f){ G.anchor=f.start-1; engage(); setSelLive(f.start-1,f.end); vib(); return; } }
-      engage(); setSelLive(G.anchor,G.anchor+1); vib();
-    },300);
-    return false;
-  }
-  function onMove(x,y,isMouse,buttons){
-    G.x=x; G.y=y;
-    if(!G.moved&&(Math.abs(x-G.sx)>8||Math.abs(y-G.sy)>8)){ G.moved=true; clearTimeout(G.lp); }
-    if(isMouse&&G.mode!=='sel'&&G.moved&&buttons&&G.anchor!==null) engage();
-    if(G.mode!=='sel')return;
-    applyTo(x,y); maybeEdge();
-  }
-  function onUp(x,y,tgt){
-    clearTimeout(G.lp);
-    if(G.mode==='sel'){ release(); return; }
-    if(!G.moved&&G.anchor!==null){
-      var cod=tgt&&tgt.dataset?tgt.dataset.cod:null;
-      if(cod){ var ab=cod.split('-'); setSel(+ab[0],+ab[1]); }
-      else if(!featOf(tgt)) setCaret(boundaryAtXY(x,y));
-    }
-    release();
-  }
-
-  if(hasPtr){
-    body.addEventListener('pointerdown',function(e){
-      if(e.pointerType==='mouse'&&e.button!==0)return;
-      if(onDown(e.clientX,e.clientY,e.target,e.pointerId,e.pointerType==='mouse')) e.preventDefault();
-    });
-    body.addEventListener('pointermove',function(e){
-      onMove(e.clientX,e.clientY,e.pointerType==='mouse',e.buttons);
-    });
-    body.addEventListener('pointerup',function(e){ onUp(e.clientX,e.clientY,e.target); });
-    body.addEventListener('pointercancel',function(){ clearTimeout(G.lp); release(); });
-  } else {
-    body.addEventListener('touchstart',function(e){
-      if(e.touches.length>1){release();return;}
-      var t=e.touches[0];
-      if(onDown(t.clientX,t.clientY,e.target)) e.preventDefault();
-    },{passive:false});
-    body.addEventListener('touchmove',function(e){
-      if(!e.touches.length)return;
-      var t=e.touches[0]; onMove(t.clientX,t.clientY,false,1);
-    },{passive:false});
-    body.addEventListener('touchend',function(e){
-      var t=e.changedTouches[0]; onUp(t.clientX,t.clientY,e.target);});
-    body.addEventListener('touchcancel',function(){clearTimeout(G.lp);release();});
-  }
-  /* Kaydırmayı yalnızca seçim kipinde engelle (pointermove iptal edilemez,
-     bunun için dokunma olayı şart). */
-  body.addEventListener('touchmove',function(e){
-    if(G.mode==='sel') e.preventDefault();
-  },{passive:false});
-
-  pane.addEventListener('scroll',function(){renderSeqWindow(false);});
-})();
-
-/* ---- seçim çubuğu ---- */
-function selSeq(){ return SEL?P.seq.slice(SEL.a,SEL.b):''; }
-function tmOf(s){
-  if(!s||s.length<2)return null;
-  var gc=0,i; for(i=0;i<s.length;i++)if(s[i]==='G'||s[i]==='C')gc++;
-  if(s.length<14) return 2*(s.length-gc)+4*gc;
-  return Math.round(64.9+41*(gc-16.4)/s.length);
-}
-function selInfoOnly(){
-  var el=document.getElementById('selinfo');
-  if(!SEL||SEL.b<=SEL.a){ el.textContent=''; return; }
-  var n=SEL.b-SEL.a, s2=P.seq.slice(SEL.a,SEL.b), gc=0, i;
-  for(i=0;i<s2.length;i++) if(s2[i]==='G'||s2[i]==='C')gc++;
-  var tm=tmOf(s2);
-  el.textContent=num(SEL.a+1)+'–'+num(SEL.b)+' · '+num(n)+' bp · '+gcL(((gc/n)*100).toFixed(0))+
-    (tm?' · Tm ~'+tm+'°C':'')+(n%3===0?' · '+(n/3)+T(' kodon'):'');
-}
-function setSelBar(){
-  var bar=document.getElementById('selbar'), acts=document.getElementById('selacts');
-  if(!SEL&&CARET!==null&&CARET!==undefined){
-    document.getElementById('selinfo').textContent=
-      T('İmleç · ')+num(CARET)+T(' ile ')+num(CARET+1)+T('. baz');
-    acts.innerHTML=
-      '<button class="pri" data-a="insert">'+T('Buraya dizi ekle')+'</button>'+
-      '<button data-a="primeins">'+T('Prime editörle ekle')+'</button>'+
-      '<button data-a="range">'+T('Aralık seç…')+'</button>'+
-      '<button data-a="clear">'+T('Temizle')+'</button>';
-    bar.classList.add('on'); return;
-  }
-  if(!SEL||SEL.b<=SEL.a){ bar.classList.remove('on'); return; }
-  selInfoOnly();
-  var n=SEL.b-SEL.a;
-  acts.innerHTML=
-    '<button class="pri" data-a="copy">'+T('Kopyala')+'</button>'+
-    '<button data-a="copyrc">'+T('Ters tamamlayıcı')+'</button>'+
-    (n>=3?'<button data-a="copyprot">'+T('Aminoasit kopyala')+'</button>':'')+
-    (n===3?'<button data-a="mutate">'+T('Aminoasit değiştir')+'</button>':'')+
-    '<button data-a="feat">'+T('Feature ekle')+'</button>'+
-    (n>=20&&n<=8000?'<button data-a="sgrna">sgRNA</button>':'')+
-    (n<=8000?'<button data-a="base">'+T('Base editör')+'</button>':'')+
-    (n<=40?'<button data-a="prime">'+T('Prime editör')+'</button>':'')+
-    '<button data-a="sdm">'+T(n<=3?'SDM / nokta mutasyon':'Mutagenez primeri')+'</button>'+
-    (n%3===0&&n>=30?'<button data-a="codon">'+T('Kodon optimize')+'</button>':'')+
-    '<button data-a="primdes">'+T('Primer tasarla')+'</button>'+
-    '<button data-a="primadd">'+T('Primer ekle')+'</button>'+
-    (n>=12?'<button data-a="blast">'+T('Plazmitte ara')+'</button>':'')+
-    (n>=12?'<button data-a="lib">'+T('Kütüphaneye ekle')+'</button>':'')+
-    '<button data-a="prot">'+T('Çeviriler')+'</button>'+
-    '<button data-a="edit">'+T('Diziyi düzenle')+'</button>'+
-    '<button data-a="range">'+T('Aralık…')+'</button>'+
-    '<button data-a="clear">'+T('Temizle')+'</button>';
-  bar.classList.add('on');
-}
-
-document.getElementById('selacts').addEventListener('click',function(e){
-  var b=e.target.closest('button'); if(!b)return;
-  if(!SEL&&b.dataset.a!=='insert'&&b.dataset.a!=='clear'&&b.dataset.a!=='range')return;
-  var a=b.dataset.a, s=selSeq();
-  if(a==='copy') copy(s,b,T('Kopyalandı ✓'));
-  else if(a==='copyrc') copy(rc(s),b,T('Ters tamamlayıcı ✓'));
-  else if(a==='copyprot') copy(selProt(),b,T('Aminoasit kopyalandı ✓'));
-  else if(a==='prot') showProt(s);
-  else if(a==='range') showRange();
-  else if(a==='feat') showAddFeature();
-  else if(a==='edit') showEdit();
-  else if(a==='primadd') showAddPrimer();
-  else if(a==='primdes') showDesign(SEL.a,SEL.b);
-  else if(a==='mutate') showMutate();
-  else if(a==='insert') showInsert();
-  else if(a==='sgrna'){ navReset(); CR.region=[SEL.a+1,SEL.b]; showCRISPR(); }
-  else if(a==='base'){ navReset();
-    if(SEL.b-SEL.a<=10) showBaseSuggest(SEL.a+1,SEL.b);
-    else { BE.region=[SEL.a+1,SEL.b]; showBaseEdit(); } }
-  else if(a==='prime'){ navReset(); PE.newSeq=null; PE.res=null; showPrimeEdit(); }
-  else if(a==='primeins'){ navReset(); PE.newSeq=null; PE.res=null;
-    SEL={a:Math.max(0,CARET-1),b:Math.max(1,CARET)}; PE.insert=true; setSelBar(); showPrimeEdit(); }
-  else if(a==='sdm'){ navReset(); MUT_NEW=null; MUT_RES=null;
-    if(SEL.b-SEL.a<=3) showSdmSuggest(); else showMutPrimer(); }
-  else if(a==='codon'){ navReset(); showOptimize(-1); }
-  else if(a==='blast'){ navReset(); showBlast(s); }
-  else if(a==='lib'){ navReset(); showMyLib(); }
-  else if(a==='clear') clearSel();
+(function(o){for(var k in o) EN[k]=o[k];})({
+'Özgüllük':'Specificity',
+'ek eşleşme':'other matches',
+'risk':'risk',
+'Yalnızca açık plazmit tarandı. Genom geneli için aşağıdaki araçlardan birini kullanın — skor da onların eğitilmiş modellerinden gelir.':'Only the open plasmid was searched. For genome-wide use one of the tools below — their scores come from trained models.',
+'Kopyalandı — yapıştırın':'Copied — paste it there',
+'Skor altı ölçütün ağırlıklı toplamıdır: GC (25), poli-T (20), ikincil yapı (20), tekrar (15), çekirdek GC (10), PAM komşusu nükleotid (10). Rehbere dokununca dökümü görünür. Bu yayımlanmış bir on-target modeli (Doench Rule Set 2, CRISPRscan) değildir — onlar eğitilmiş modellerdir; nihai seçim için CRISPOR/CHOPCHOP kullanın.':'The score is a weighted sum of six criteria: GC (25), poly-T (20), secondary structure (20), repeats (15), seed GC (10), PAM-proximal nucleotide (10). Tap a guide to see the breakdown. This is not a published on-target model (Doench Rule Set 2, CRISPRscan) — those are trained models; use CRISPOR/CHOPCHOP for the final choice.',
+'Enzim ara':'Search enzymes',
+'enzim adı ya da dizi — ör. GAATTC':'enzyme name or sequence — e.g. GAATTC',
+'enzim adı ya da tanıma dizisi':'enzyme name or recognition sequence',
+'kesenler':'cutters',
+'Eşleşen enzim yok.':'No matching enzyme.',
+'İlk 120 gösteriliyor — aramayı daraltın.':'Showing the first 120 — narrow the search.',
+'Veriler NEB NEBuffer performans tablosundan türetilmiştir.':'Data derived from NEB\'s NEBuffer performance chart.',
+'Tanıma dizisi':'Recognition sequence',
+'Uç':'End',
+'Önerilen tampon':'Recommended buffer',
+'İnkübasyon':'Incubation',
+'Isıyla inaktivasyon':'Heat inactivation',
+'Metilasyon':'Methylation',
+'İzoşizomer':'Isoschizomer',
+'Uyumlu uç':'Compatible end',
+'Bu dizideki kesimler':'Cut sites in this sequence',
+'Kesim sayısı':'Number of cuts',
+'kesim bu bazdan sonra':'cuts after this base',
+'Kesmiyor.':'Does not cut.',
+'Haritadan kaldır':'Remove from the map',
+'Buradan lineerleştir':'Linearize here',
+'Bu enzimle kes':'Digest with this enzyme',
+'Enzim bulunamadı.':'Enzyme not found.',
+'duyarlı değil':'not sensitive',
+'bloke':'blocked',
+'örtüşen metilasyonla bloke':'blocked by overlapping methylation',
+'örtüşen metilasyonla zayıflar':'impaired by overlapping methylation',
+'bazı örtüşmelerde bloke':'blocked by some overlapping combinations',
+'yok':'none',
+'Konumlar kesim noktasıdır (o bazdan sonra kesilir).':'Positions are cut sites (the cut falls after that base).',
+'Dizi lineer kabul edildi — + menüsünden değiştirebilirsiniz.':'The sequence is treated as linear — you can change that from the + menu.',
+'enzim yüklü.':'enzymes loaded.',
+'Araçlar':'Tools',
+'Klonlama ve düzenleme':'Cloning and editing',
+'Analiz':'Analysis',
+'Dizi dönüştürme':'Transform the sequence',
+'Primer ve oligo':'Primers and oligos',
+'Kodon ve protein':'Codons and protein',
+'restriksiyon · Gibson · Golden Gate':'restriction · Gibson · Golden Gate',
+'CRISPR tasarımı':'CRISPR design',
+'Base editör':'Base editor',
+'CBE / ABE':'CBE / ABE',
+'Prime editör':'Prime editor',
+'fragman + jel':'fragments + gel',
+'iki iplik':'both strands',
+'Sanger okuması':'Sanger read',
+'GC · MW':'GC · MW',
+'Enzimler':'Enzymes',
+'tampon · detay':'buffer · detail',
+'Haritada enzim':'Enzymes on the map',
+'seçili':'selected',
+'göster':'show',
+'kesim bölgesinden':'at a cut site',
+'Başlangıcı kaydır':'Shift the origin',
+'dairesel':'circular',
+'Ters tümleyici':'Reverse complement',
+'Geri al':'Undo',
+'Oligo analizi':'Oligo analysis',
+'hairpin · dimer':'hairpin · dimer',
+'Tm koşulları':'Tm conditions',
+'tampon · Mg²⁺':'buffer · Mg²⁺',
+'Primer tasarla':'Design primers',
+'seçimden':'from the selection',
+'Sekanslama planı':'Sequencing plan',
+'kapsama':'coverage',
+'Kodon tablosu':'Codon table',
+'tablo':'tables',
+'Protein özellikleri':'Protein properties',
+'RNA katlama':'RNA folding',
+'ikincil yapı':'secondary structure',
+'Dışa aktar':'Export',
+'Harita görüntüsü':'Map image',
+'GenBank kopyala':'Copy GenBank',
+'panoya':'to clipboard',
+'Dosyalar, iCloud Drive, Mail eki ve Dropbox\'tan seçebilirsiniz.':'You can pick from Files, iCloud Drive, a Mail attachment or Dropbox.',
+'İndirilen GenBank dosyası .gb.txt uzantısıyla gelir; Dosyalar uygulamasında .gb olarak yeniden adlandırınca SnapGene açar.':'The downloaded GenBank file comes with a .gb.txt extension; rename it to .gb in the Files app and SnapGene opens it.',
+'Hazırlanıyor…':'Coming up…',
+'Kodon optimize':'Optimise codons',
+'Kütüphaneye ekle':'Add to library',
+'Önce bir bölge seçin.':'Select a region first.',
+'Tüm diziye genişlet':'Expand to the whole sequence',
+'enzimle kes':'cut with enzymes',
+'bölge / feature → PCR':'region / feature → PCR',
+'Feature seç':'Pick a feature',
+'Aralık (1-tabanlı)':'Range (1-based)',
+'Aralığı uygula':'Apply the range',
+'Amplikon':'Amplicon',
+'kesilince':'after digestion',
+'PCR primerleri':'PCR primers',
+'bölgesi':'site',
+'5′ uçlara 6 nt dolgu + restriksiyon bölgesi eklendi; enzimlerin uçtan kesebilmesi için gerekli.':'A 6 nt pad plus the restriction site is added to the 5′ ends, which the enzymes need in order to cut near an end.',
+'Bu aralık için primer üretilemedi.':'Could not design primers for this range.',
+'Bölge/feature → PCR sekmesine geçip uçlara siteleri primerle ekleyebilirsiniz.':'Switch to the region/feature → PCR tab to add the sites to the ends by PCR.',
+'5′ G protospacer\'in kendisi':'the 5′ G is the protospacer\'s own',
+'5′ G U6 için eklendi':'5′ G added for U6',
+'yapışkan uç':'sticky end',
+'(QuikChange formülü)':'(QuikChange formula)',
+'(nearest-neighbour)':'(nearest-neighbour)',
+'20 µL reaksiyonda tipik olarak 50–100 ng vektör kullanılır; 3:1 oran yapışkan uçlar için iyi bir başlangıçtır.':'A 20 µL reaction typically uses 50–100 ng of vector; 3:1 is a good starting ratio for sticky ends.',
+'Aminoasit dizisini yapıştırın; seçtiğiniz organizma/doku tablosuna göre kodon dizisi üretilir.':'Paste an amino-acid sequence; a coding sequence is generated from the organism/tissue table you pick.',
+'Aranan çıkıntı':'Overhang needed',
+'Açık diziyi ekle':'Add the open sequence',
+'Birimler C₁/C₂ ve V₂ ile aynıdır.':'Units are the same as C₁/C₂ and V₂.',
+'Boş bırakırsanız delesyon olur. Daha uzun bir dizi yazarsanız insersiyon.':'Leave it empty for a deletion. Type a longer sequence for an insertion.',
+'Bu enzimler vektörü kesmiyor.':'These enzymes do not cut the vector.',
+'Bu eşikte rehber yok.':'No guide at this threshold.',
+'Bu parçada enzim bölgesi yok':'No enzyme site in this fragment',
+'Bu plazmitte başka eşleşme yok.':'No other match in this plasmid.',
+'Bölge':'Region',
+'Bölge çok büyük — en fazla 8 kb seçin.':'Region too large — select at most 8 kb.',
+'CRISPR sgRNA tasarımı':'CRISPR sgRNA design',
+'C₂, C₁\'den küçük olmalı.':'C₂ must be smaller than C₁.',
+'Derişim':'Concentration',
+'Değişikliği diziye uygula':'Apply the change to the sequence',
+'Değiştirilecek bölgeyi dizide seçin.':'Select the region to change in the sequence.',
+'Dizi sekmesinde bir bölge seçerseniz yalnızca orada arar. Tüm plazmit çok fazla sonuç verir.':'Select a region in the Sequence tab to search only there. The whole plasmid gives far too many hits.',
+'Diziyi üret':'Generate sequence',
+'Ekler':'Additions',
+'En az 3 aminoasit girin.':'Enter at least 3 amino acids.',
+'En az 30 baz gerekir.':'At least 30 bases are needed.',
+'Enzim seçin.':'Pick an enzyme.',
+'Etrafından (back-to-back, KLD)':'Around the plasmid (back-to-back, KLD)',
+'Feature olarak ekle':'Add as a feature',
+'GC düşük':'low GC',
+'GC yüksek':'high GC',
+'Gereken insert':'Insert needed',
+'Gibson için uçlara 20–30 bp örtüşen kuyruk ekleyin; aşağıdaki buton bu kuyrukları taşıyan primerleri üretir.':'For Gibson, add 20–30 bp overlapping tails to the ends; the button below designs primers carrying those tails.',
+'Gibson primerleri':'Gibson primers',
+'Gibson ürünü':'Gibson product',
+'Golden Gate ürünü':'Golden Gate product',
+'Hacim (µL)':'Volume (µL)',
+'Hacim girerseniz nM derişimi de çıkar.':'Enter a volume to also get the nM concentration.',
+'Halka kapanmıyor':'The circle does not close',
+'Halka kapanmıyor — son parça ile ilk parça örtüşmüyor.':'The circle does not close — the last fragment does not overlap the first.',
+'Her parça, kendi içine bakan BsaI/BsmBI bölgeleri taşımalı. 4 nt çıkıntılar zincirlenir.':'Every fragment needs inward-facing BsaI/BsmBI sites. The 4 nt overhangs are chained.',
+'Her parçanın uçlarına, komşu parçadan':'To each fragment\'s ends,',
+'Hesaplayıcılar':'Calculators',
+'Hesaplayıcılar (ng↔pmol, ligasyon, seyreltme)':'Calculators (ng↔pmol, ligation, dilution)',
+'Insert dizisi okunamadı.':'Could not read the insert sequence.',
+'Kalıba oturan kısımların Tm':'Tm of the template-binding parts',
+'Kesim noktası':'Cut site',
+'Klonlama':'Cloning',
+'Klonlama (restriksiyon / Gibson / Golden Gate)':'Cloning (restriction / Gibson / Golden Gate)',
+'Klonlama oligoları':'Cloning oligos',
+'Konum / iplik':'Position / strand',
+'Kopya sayısı':'Copy number',
+'Kütle (ng)':'Mass (ng)',
+'Lineer ürün 5′ fosforile edilip kendi üzerine bağlanır (KLD).':'The linear product is 5′ phosphorylated and self-ligated (KLD).',
+'Madde miktarı':'Amount',
+'Molar miktar':'Molar amount',
+'Mutagenez primeri':'Mutagenesis primer',
+'Mutagenez primeri (seçimden)':'Mutagenesis primer (from the selection)',
+'Omurga parçası':'Backbone fragment',
+'Omurga uçları':'Backbone ends',
+'Oran (insert:vektör)':'Ratio (insert:vector)',
+'Organizma / doku':'Organism / tissue',
+'Parça ekle':'Add a fragment',
+'Parçalar':'Fragments',
+'Parçaların uçları 15–40 bp örtüşmeli. Örtüşmeleri kendisi bulur; yön fark etmez.':'Fragment ends must overlap by 15–40 bp. Overlaps are found automatically; orientation does not matter.',
+'Parçanın iki ucu da kesilmiyor':'Both ends of the fragment are not cut',
+'Plazmit içi off-target':'Off-targets within the plasmid',
+'Primer üretilemedi.':'Could not design a primer.',
+'Primerleri üret':'Design primers',
+'Protein (tek harf)':'Protein (one-letter)',
+'Proteinden DNA':'Protein to DNA',
+'Proteinden DNA (geri çeviri)':'Protein to DNA (reverse translation)',
+'Protokolün ≥78 °C kuralı kendi formülüne göredir; NN değeri aynı ölçekte değildir. PCR sonrası DpnI ile kalıbı sindirin.':'The protocol\'s ≥78 °C rule refers to its own formula; the NN value is not on the same scale. Digest the template with DpnI after PCR.',
+'QuikChange tipi (örtüşen çift)':'QuikChange style (overlapping pair)',
+'Restriksiyon':'Restriction',
+'Skor':'Score',
+'Skor yayımlanmış bir on-target modeli değildir; GC, poli-T, tekrar ve ikincil yapı kurallarının özetidir. Nihai seçim için CRISPOR/CHOPCHOP gibi bir genom-geneli aracı kullanın.':'The score is not a published on-target model; it summarises GC, poly-T, repeat and secondary-structure rules. For the final choice use a genome-wide tool such as CRISPOR or CHOPCHOP.',
+'Stoktan al':'Take from stock',
+'Sıra':'Order',
+'Tanınmayan aminoasit':'Unrecognised amino acid',
+'Telefonu yan çevirirseniz panel genişler.':'Turn the phone sideways and the panel gets wider.',
+'Tezgâh':'Bench',
+'Uyarılar':'Warnings',
+'Uzunluk (bp)':'Length (bp)',
+'Uç uyumu':'End compatibility',
+'Uçlar uymuyor':'Ends do not match',
+'Vektör':'Vector',
+'Vektör (bp)':'Vector (bp)',
+'Vektör (ng)':'Vector (ng)',
+'Vektör:insert molar oranından gereken insert kütlesi.':'The insert mass needed for a vector:insert molar ratio.',
+'Vektörü açacak enzimleri seçin (bir ya da iki).':'Pick the enzymes that open the vector (one or two).',
+'Yalnızca açık plazmit tarandı; genom-geneli off-target için ayrı bir araç gerekir.':'Only the open plasmid was searched; genome-wide off-targets need a separate tool.',
+'Yapıyı oluştur':'Build the construct',
+'Yeni dizi olarak aç':'Open as a new sequence',
+'Yerine gelecek dizi':'Replacement sequence',
+'Yöntem':'Method',
+'başa ATG ekle':'add ATG at the start',
+'bp kuyruk eklenir. Tm değerleri yalnızca kalıba oturan kısım içindir.':'bp of tail from the neighbouring fragment is added. Tm values are for the template-binding part only.',
+'dizi yapıştırın':'paste a sequence',
+'doğal dağılım':'natural distribution',
+'en sık kodon':'most frequent codon',
+'geri çeviri':'reverse translation',
+'geri çevrilmiş CDS':'reverse-translated CDS',
+'ham uç':'raw end',
+'her iki yanda':'on each side',
+'her iki yönde':'in both orientations',
+'insert':'insert',
+'insert (ters)':'insert (reversed)',
+'insert dizisini yapıştırın (FASTA, GenBank ya da düz dizi)':'paste the insert sequence (FASTA, GenBank or plain sequence)',
+'insert uçları':'insert ends',
+'klonlama':'cloning',
+'küt':'blunt',
+'lentiCRISPRv2 / pX330 tipi BsmBI–BbsI vektörler için yapışkan uçlu çift.':'A sticky-ended pair for lentiCRISPRv2 / pX330 type BsmBI–BbsI vectors.',
+'ligasyon':'ligation',
+'omurga':'backbone',
+'oturan':'binding',
+'saç tokası':'hairpin',
+'seyreltme':'dilution',
+'seçili bölge':'selected region',
+'seçim':'selection',
+'sgRNA':'sgRNA',
+'sgRNA tasarımı':'sgRNA design',
+'skor ≥':'score ≥',
+'son hacim':'final volume',
+'sona durdurma kodonu ekle':'add a stop codon at the end',
+'tekrar':'repeat',
+'ters yönde':'in the reverse orientation',
+'tüm dizi':'the whole sequence',
+'uyumlu':'compatible',
+'uyumsuz':'incompatible',
+'uyumsuzluk':'mismatches',
+'vektör':'vector',
+'yapıştırılan':'pasted',
+'yapıştırılan dizi':'pasted sequence',
+'Çift iplikli DNA: ortalama 617,9 Da/bp (SantaLucia dNMP kütleleri).':'Double-stranded DNA: 617.9 Da/bp on average (SantaLucia dNMP masses).',
+'Çıkıntılar eşleşmiyor':'Overhangs do not match',
+'Önce bir vektör açın.':'Open a vector first.',
+'Örtüşme bulunamadı':'No overlap found',
+'Örtüşme primerleri tasarla':'Design overlap primers',
+'Örtüşmeler':'Overlaps',
+'Ürün':'Product',
+'Üstteki çift BsmBI/BbsI ile açılmış vektöre doğrudan bağlanır; 5′ G eklenmişse U6 başlangıcı içindir.':'The pair above ligates straight into a BsmBI/BbsI-opened vector; a 5′ G is added for the U6 start.',
+'Üzerine ekle':'Add',
+'çok parametreli':'multi-parameter',
+'İkincil yapı':'Secondary structure',
+'İnsert':'Insert',
+'İnsert (bp)':'Insert (bp)',
+'İnsert bu enzimlerle kesilmiyor.':'The insert is not cut by these enzymes.',
+'İnsert kaynağı':'Insert source',
+'İnsert parçası':'Insert fragment',
+'İnserti oku':'Read the insert',
+'Feature kütüphanem':'My feature library',
+'Buraya eklediğiniz diziler, yeni bir plazmit açtığınızda otomatik olarak tanınır. Cihazınızda saklanır.':'Sequences you add here are recognised automatically when you open a new plasmid. They stay on your device.',
+'Seçili bölgeden ekle':'Add from the selection',
+'element adı':'element name',
+'Kütüphaneye ekle':'Add to library',
+'Kayıtlı elementler':'Saved elements',
+'Dizi sekmesinde bir bölge seçerseniz buradan kütüphaneye ekleyebilirsiniz.':'Select a region in the Sequence tab and you can add it to the library from here.',
+'Bu diziyi yeniden tanı':'Re-annotate this sequence',
+'Bir ad girin.':'Enter a name.',
+'En az 12 baz seçin.':'Select at least 12 bases.',
+'kendi kütüphanem':'my library',
+'Harita görüntüsünü indir (PNG)':'Download map image (PNG)',
+'Önce Harita sekmesini açın.':'Open the Map tab first.',
+'İndirilemedi':'Download failed',
+'Son açılanlar':'Recently opened',
+'adsız':'untitled',
+'kaldır':'remove',
+'Haritada enzim göster':'Show enzymes on the map',
+'En çok 12 enzim. Kesim noktaları dairesel ve lineer haritada işaretlenir.':'Up to 12 enzymes. Cut sites are marked on the circular and linear map.',
+'Hepsini kaldır':'Remove all',
+'Tek kesenleri göster':'Show single cutters',
+'1–3 kesim':'1–3 cuts',
+'5\' rampa (ilk 12 kodon yavaş)':'5\' ramp (first 12 codons slow)',
+'Başlangıç noktasını kaydır':'Shift the origin',
+'Belirsiz baz':'Ambiguous bases',
+'Boşluksuz hizalama: insersiyon/delesyon içeren okumalarda kapsam düşük görünebilir.':'Ungapped alignment: coverage can look low for reads with insertions or deletions.',
+'Bu eşikte ORF yok.':'No ORF at this threshold.',
+'Bu feature 3\'ün katı değil, kodon olarak okunamıyor.':'This feature is not a multiple of 3, so it cannot be read as codons.',
+'Bulunan':'Found',
+'Dairesel haritada 1 numaralı bazın nereye düşeceğini seçin. Feature konumları birlikte kayar.':'Choose where base 1 should sit on the circular map. Feature positions shift with it.',
+'Dizi hizala':'Align a sequence',
+'Dizi hizala (Sanger okuması)':'Align a sequence (Sanger read)',
+'Dizi istatistikleri':'Sequence statistics',
+'Diziyi dönüştür':'Transform the sequence',
+'Diğer araçlar…':'More tools…',
+'Diğer eşleşmeler':'Other matches',
+'Dışa aktar':'Export',
+'En az 20 baz girin.':'Enter at least 20 bases.',
+'En iyi eşleşme':'Best match',
+'En kısa ORF':'Shortest ORF',
+'En çok üç enzim. Fragman boyları gerçek kesim noktasına göredir.':'Up to three enzymes. Fragment sizes use the real cut position.',
+'Eşleşme bulunamadı.':'No match found.',
+'FASTA dosyası indir':'Download FASTA file',
+'Farklar':'Differences',
+'Feature\u2019ı sil':'Delete feature',
+'Fragman':'Fragments',
+'GC eğrisi':'GC curve',
+'Geçersiz konum.':'Invalid position.',
+'Her aminoasit için organizmanın en sık kodonu kullanılır. En yüksek CAI\'yi verir; tekrar ve GC dengesi gözetilmez.':'Uses the organism\'s most frequent codon for every amino acid. Highest CAI, but repeats and GC balance are ignored.',
+'Her durdurma kodonu için en uzun ATG başlangıcı gösterilir. Dairesel dizide başlangıcı geçen ORF\'ler de taranır.':'For each stop codon the longest ATG start is shown. In a circular sequence, ORFs crossing the origin are scanned too.',
+'Hizala':'Align',
+'Hizalama':'Alignment',
+'Hizalanan bölgede fark yok.':'No differences in the aligned region.',
+'Kapsam / kimlik':'Coverage / identity',
+'Kaydır':'Shift',
+'Kesim bulunamadı.':'No cut site found.',
+'Kesim bölgesinden lineerleştir':'Linearize at a cut site',
+'Kesim görmek için enzim seçin.':'Pick an enzyme to see the digest.',
+'Lineerleştir':'Linearize',
+'Molekül ağırlığı':'Molecular weight',
+'Nadir kodonlar elenir, GC penceresi hedeflenir, uzun tekrar ve homopolimerler kırılır, kriptik splice ve poliA sinyalleri kaçınılır, 5\' uçta doğal yavaşlama rampası bırakılır.':'Rare codons are removed, a GC window is targeted, long repeats and homopolymers are broken, cryptic splice and polyA signals are avoided, and a natural slow ramp is left at the 5\' end.',
+'ORF bulucu':'ORF finder',
+'Okuma':'Read',
+'Plazmid araçları':'Plasmid tools',
+'Sanal kesim':'Virtual digest',
+'Sanal kesim ve jel':'Virtual digest and gel',
+'Sanger okuması ya da herhangi bir diziyi yapıştırın; plazmitte nereye oturduğu ve farklar gösterilir.':'Paste a Sanger read or any sequence; where it lands in the plasmid and every difference are shown.',
+'Seçimi temizle':'Clear selection',
+'SnapGene dosyası okunamadı — SnapGene\'de File → Export → GenBank (.gb) ile dışa aktarıp deneyin.':'Could not read the SnapGene file — export it from SnapGene with File → Export → GenBank (.gb) and try again.',
+'Tek kesen bir enzim seçin; plazmit o noktadan açılır.':'Pick a single cutter; the plasmid opens at that point.',
+'Tek kesen enzim yok.':'No single cutter.',
+'Tüm diziyi ters-tümleyici yap':'Reverse-complement the whole sequence',
+'Tümör tipleri (TCGA)':'Tumour types (TCGA)',
+'Türler':'Species',
+'Uyumsuzluk':'Mismatches',
+'Yeni başlangıç (bp)':'New origin (bp)',
+'aç':'open',
+'ekle':'add',
+'fark daha.':'more differences.',
+'fragman <100 bp':'fragments <100 bp',
+'hepsi':'all',
+'kayan pencere':'sliding window',
+'kesilmedi':'not cut',
+'kesim':'digest',
+'kesim fragmanı':'digest fragment',
+'kodon':'codons',
+'merdiven':'ladder',
+'tek kesen':'single cutters',
+'toplam':'total',
+'uç':'end',
+'İnsan dokuları (GTEx)':'Human tissues (GTEx)',
+'… ve':'… and',
+'Mg²⁺ içeren bir tampon seçmek Tm\'yi tipik olarak 5–7 °C yükseltir; dizayn penceresini (varsayılan 57–65 °C) buna göre kaydırmayı unutmayın.':'Choosing a Mg²⁺-containing buffer typically raises Tm by 5–7 °C; remember to shift the design window (default 57–65 °C) accordingly.',
+'Tm koşulları':'Tm conditions',
+'Tampon / polimeraz':'Buffer / polymerase',
+'dNTP toplam (mM)':'Total dNTP (mM)',
+'Primer derişimi (nM)':'Primer conc. (nM)',
+'Uygula':'Apply',
+'Vazgeç':'Cancel',
+'Oligo analizi':'Oligo analysis',
+'Uzunluk / GC':'Length / GC',
+'Saç tokası (hairpin)':'Hairpin',
+'Sap / ilmek':'Stem / loop',
+'Kayda değer saç tokası yok.':'No significant hairpin.',
+'Kendi kendine dimer':'Self-dimer',
+'3\' uç dimeri':'3′-end dimer',
+'Eş primerle dimer (hetero)':'Hetero-dimer with partner',
+'Kayda değer dimer yok.':'No significant dimer.',
+'Kayda değer hetero-dimer yok.':'No significant hetero-dimer.',
+'Plazmitte ara (BLAST)':'Search plasmid (BLAST)',
+'Plazmitte ara':'Search plasmid',
+'Aranacak dizi yok.':'No sequence to search.',
+'Önce bir dizi açın.':'Open a sequence first.',
+'Sonuç':'Verdict',
+'Tam eşleşme':'Perfect matches',
+'Riskli kısmi':'Risky partial',
+'Hiç eşleşme bulunamadı.':'No matches found.',
+'Tek ve özgül':'Single and specific',
+'Birden çok tam eşleşme':'Multiple perfect matches',
+'Yan bağlanma riski':'Mispriming risk',
+'Tam eşleşme yok':'No perfect match',
+'3\' uç':'3′ end',
+'tam':'perfect',
+'özel':'custom',
+'Koşulları değiştir':'Change conditions',
+'Oligo analizi (hairpin / dimer)':'Oligo analysis (hairpin / dimer)',
+'analiz':'analyse',
+'plazmitte ara':'search plasmid',
+'Primer araçları':'Primer tools',
+'Tm koşulları (tampon / Mg²⁺)':'Tm conditions (buffer / Mg²⁺)',
+'Oligo analizi (yapıştır)':'Oligo analysis (paste)',
+'Plazmitte dizi ara (BLAST)':'Search sequence in plasmid (BLAST)',
+'Eş primer (isteğe bağlı)':'Partner primer (optional)',
+'Analiz et':'Analyse',
+'En az 6 baz girin.':'Enter at least 6 bases.',
+'Plazmitte dizi ara':'Search sequence in plasmid',
+'Ara':'Search',
+'En az 10 baz girin.':'Enter at least 10 bases.',
+'kodon sayıldı.':'codons counted.',
+'Mg²⁺ > 0 iken Owczarzy ve ark. 2008 düzeltmesi, aksi hâlde SantaLucia 1998 kullanılır. Bu NEB\'in kendi modeli değildir; NEB Tm Calculator farklı sonuç verebilir.':'With Mg²⁺ > 0 the Owczarzy et al. 2008 correction is used, otherwise SantaLucia 1998. This is not NEB\'s own model; the NEB Tm Calculator may give a different value.',
+'ΔG değerleri en-yakın-komşu DNA parametreleriyle (SantaLucia & Hicks 2004) hesaplanır; IDT OligoAnalyzer\'ın kendi algoritması değildir. Eşik: hairpin ≤ −3,5 ve dimer ≤ −9 kcal/mol sorunlu sayılır.':'ΔG values use nearest-neighbour DNA parameters (SantaLucia & Hicks 2004); this is not IDT OligoAnalyzer\'s own algorithm. Thresholds: hairpin ≤ −3.5 and dimer ≤ −9 kcal/mol are treated as problematic.',
+'Seed-and-extend (11-mer tohum, boşluksuz uzatma); gerçek BLAST değildir ve yalnızca açık dizide arar. 3′ uç sütunu, primerin son 8 bazından kaçının eşleştiğini gösterir — yanlış priming için belirleyici olan budur.':'Seed-and-extend (11-mer seed, ungapped extension); not a real BLAST, and it searches only the open sequence. The 3′-end column shows how many of the primer\'s last 8 bases match — that is what decides mispriming.',
+'Bir oligo dizisi yapıştırın: Tm, saç tokası ve dimer ΔG değerleri hesaplanır.':'Paste an oligo sequence: Tm, hairpin and dimer ΔG are computed.',
+'Primer ya da herhangi bir kısa diziyi açık plazmidin iki ipliğinde arar.':'Searches a primer or any short sequence on both strands of the open plasmid.',
+'Tm: nearest-neighbour (SantaLucia & Hicks 2004)':'Tm: nearest-neighbour (SantaLucia & Hicks 2004)',
+'Primer':'Primers',
+'primer':'primer',
+'Bu dizide primer yok.':'No primers in this sequence.',
+'Dizi sekmesinde bir bölge seçip “Primer ekle” diyebilir ya da aşağıdan yeni primer tasarlayabilirsiniz.':
+   'Select a region in the Sequence tab and tap \u201cAdd primer\u201d, or design new primers below.',
+'Primer tasarla':'Design primers',
+'Primer ekle':'Add primer',
+'Primeri sil':'Delete primer',
+'Dizide göster':'Show in sequence',
+'Dizi':'Sequence',
+'Yön':'Direction',
+'İleri (düz iplik)':'Forward (plus strand)',
+'Geri (ters tamamlayıcı)':'Reverse (reverse complement)',
+'Önce dizide bir bölge seçin.':'Select a region in the sequence first.',
+"3' dimer":"3' dimer",
+'Saç tokası':'Hairpin',
+'düz iplik':'plus strand',
+'Tm: nearest-neighbour (SantaLucia), 50 mM Na⁺, 250 nM primer.':
+   'Tm: nearest-neighbour (SantaLucia), 50 mM Na\u207a, 250 nM primer.',
+'Hedef bölgenin iki ucuna ileri ve geri primer aranır. Bölgeyi dizide seçerek ya da aşağıdan yazarak belirleyin.':
+   'Forward and reverse primers are searched at the two ends of the target region. Set it by selecting in the sequence or typing below.',
+'Hedef bölge':'Target region',
+'en az / hedef / en çok':'min / optimum / max',
+'Uzunluk (nt)':'Length (nt)',
+'Na⁺ (mM) / primer (nM)':'Na\u207a (mM) / primer (nM)',
+"3' GC kelepçesi iste":"Require a 3' GC clamp",
+'Tasarla':'Design',
+'Geçerli bir bölge girin.':'Enter a valid region.',
+'Bu ölçütlerle aday bulunamadı. Tm veya uzunluk aralığını genişletin.':
+   'No candidates under these criteria. Widen the Tm or length range.',
+'En iyi çiftler':'Best pairs',
+'Çift':'Pair',
+'ürün':'product',
+'çapraz dimer':'cross dimer',
+'İkisini de ekle':'Add both',
+'Tm: nearest-neighbour (SantaLucia), girilen tuz ve primer derişimiyle.':
+   'Tm: nearest-neighbour (SantaLucia), at the salt and primer concentrations entered.',
+'Kodon araçları':'Codon tools',
+'Kodon kullanım tablosu':'Codon usage table',
+'Kodon kullanımı':'Codon usage',
+'Organizma':'Organism',
+'insan':'human',
+'fare':'mouse',
+'maya':'yeast',
+'sirkesineği':'fruit fly',
+'tavuk':'chicken',
+'ev faresi':'house mouse',
+'Oranlar her aminoasit içinde kendi sinonim kodonlarına göredir (toplamı %100).':
+   'Frequencies are relative within each amino acid\u2019s synonymous codons (summing to 100%).',
+'Kaynak: Kazusa CUTG (Nakamura 2000) türevi.':'Source: derived from Kazusa CUTG (Nakamura 2000).',
+'Tablo içe aktar':'Import a table',
+'Açık diziden tablo türet':'Derive from open sequence',
+'Bu tabloyu sil':'Delete this table',
+'İçe aktar':'Import',
+'Tablo metni':'Table text',
+'Özel tablo':'Custom table',
+'Kullanıcı tarafından içe aktarıldı.':'Imported by the user.',
+'Bu dizideki kodlayan bölgelerden türetildi':'Derived from the coding regions of this sequence',
+'Bu dizide tablo türetmeye yetecek kodlayan bölge yok.':'Not enough coding sequence here to derive a table.',
+'Tabloda 64 kodon bulunamadı':'Could not find 64 codons in the table',
+'Kazusa, HIVE-CUTs/CoCoPUTs ya da basit CSV metnini yapıştırın. 64 kodon ve yanlarındaki sayılar (adet ya da ‰) tanınır; oranlar her aminoasit içinde yeniden normalize edilir.':
+   'Paste a Kazusa, HIVE-CUTs/CoCoPUTs or plain CSV table. The 64 codons and the numbers beside them (counts or per-mille) are recognised; frequencies are renormalised within each amino acid.',
+'Aminoasit değiştir':'Change amino acid',
+'Şu an':'Currently',
+'Hedef aminoasit':'Target amino acid',
+'ters iplik':'reverse strand',
+'Önce tam bir kodon seçin (3 bp).':'Select exactly one codon (3 bp) first.',
+'Kodona dokununca dizi değişir. Oranlar':'Tap a codon to apply it. Frequencies for',
+'mevcut':'current',
+'baz':'nt',
+'Kodon optimize et':'Codon optimise',
+'Kodon optimizasyonu':'Codon optimisation',
+'Hedef organizma':'Target organism',
+'Mod':'Mode',
+'En çok tercih edilen kodon':'Most preferred codon',
+'Doğal dağılım':'Natural distribution',
+'Oto (çok parametreli)':'Auto (multi-parameter)',
+'Önizle':'Preview',
+'Önizleme':'Preview',
+'Önce':'Before',
+'Sonra':'After',
+'Nadir kodon':'Rare codons',
+'En uzun homopolimer':'Longest homopolymer',
+'Splice donör motifi':'Splice donor motifs',
+'Nükleotid benzerliği':'Nucleotide identity',
+'Protein dizisi birebir korundu.':'Protein sequence preserved exactly.',
+'UYARI: protein dizisi değişti, uygulamayın.':'WARNING: the protein changed — do not apply.',
+'Yeni dizi (kodlayan iplik)':'New sequence (coding strand)',
+'Diziye uygula':'Apply to sequence',
+'Yeni diziyi kopyala':'Copy new sequence',
+'Bu feature 3\u2019ün katı değil, kodon olarak okunamıyor.':'This feature is not a multiple of 3, so it cannot be read as codons.',
+'GC hedefi (%)':'GC target (%)',
+'En düşük kodon payı (%)':'Minimum codon share (%)',
+'5\u2019 rampa (ilk 12 kodon yavaş)':'5\u2019 ramp (first 12 codons slow)',
+'Kriptik splice donör motiflerinden kaçın':'Avoid cryptic splice donor motifs',
+'Erken poliA sinyallerinden kaçın':'Avoid premature polyA signals',
+'Kaçınılacak enzim bölgeleri (virgülle)':'Enzyme sites to avoid (comma separated)',
+'Her aminoasit için organizmanın en sık kodonu kullanılır. En yüksek CAI\u2019yi verir; tekrar ve GC dengesi gözetilmez.':
+   'Uses the organism\u2019s most frequent codon for every amino acid. Gives the highest CAI but ignores repeats and GC balance.',
+'Kodonlar organizmanın doğal oranlarıyla rastgele seçilir; nadir kodonlar da doğal payları kadar yer alır.':
+   'Codons are drawn at random in the organism\u2019s natural proportions, so rare codons appear at their natural share.',
+'Nadir kodonlar elenir, GC penceresi hedeflenir, uzun tekrar ve homopolimerler kırılır, kriptik splice ve poliA sinyalleri kaçınılır, 5\u2019 uçta doğal yavaşlama rampası bırakılır.':
+   'Rare codons are dropped, a GC window is targeted, long repeats and homopolymers are broken, cryptic splice and polyA signals are avoided, and a natural slow ramp is kept at the 5\u2019 end.',
+'Dosya okunamadı.':'Could not read the file.',
+'Dosya tanınamadı':'Unrecognised file',
+'Desteklenen biçimler: GenBank (.gb/.gbk), FASTA, SnapGene (.dna) ve düz dizi metni.':
+   'Supported: GenBank (.gb/.gbk), FASTA, SnapGene (.dna) and plain sequence text.',
+'Dosya boş.':'The file is empty.',
+'İkili bir dosya gibi görünüyor.':'This looks like a binary file.',
+'İçinde tanınan bir dizi yok.':'No recognisable sequence inside.',
+'SnapGene dosyası okunamadı — SnapGene\u2019de File → Export → GenBank (.gb) ile dışa aktarıp deneyin.':
+   'Could not read this SnapGene file — export it with File → Export → GenBank (.gb) and try again.',
+'Örnek (FASTA)':'Sample (FASTA)',
+'Ham dizi':'Raw sequence',
+'Yapıştırma':'Pasted',
+'Yapıştırılan dizi':'Pasted sequence',
+'Adsız dizi':'Unnamed sequence',
+'yeni feature':'new feature',
+'2–3 kesen':'2–3 cuts',
+' · otomatik bulundu':' · auto-detected',
+' bp görünüyor':' bp shown',
+'Otomatik bulunan açık okuma çerçevesi':'Automatically detected open reading frame'
 });
-function copy(txt,btn,okmsg){
-  var old=btn.textContent;
-  if(navigator.clipboard) navigator.clipboard.writeText(txt).then(
-    function(){btn.textContent=okmsg; setTimeout(function(){btn.textContent=old;},1400);},
-    function(){btn.textContent=T('Kopyalanamadı');});
+
+function T(x){ return (LANG==='en'&&EN[x]!==undefined)?EN[x]:x; }
+function setLang(l){
+  LANG=l; try{localStorage.setItem('plazmit:lang',l);}catch(e){}
+  applyLang(); if(P){renderAll(); setSelBar();} closeSheet();
 }
-function selProt(){
-  var s=selSeq(); if(!s)return '';
-  var r=rowsMeta?rowsMeta[Math.min(rowsMeta.length-1,Math.floor(SEL.a/BPL))]:null;
-  if(r) for(var i=0;i<r.aas.length;i++){
-    var g=r.aas[i];
-    if(SEL.a>=g.start-1&&SEL.a<g.end&&g.strand===-1) return translate(rc(s));}
-  return translate(s);
+function applyLang(){
+  document.documentElement.lang=LANG;
+  var tb=document.querySelectorAll('#tabs button'),i;
+  var names=['Harita','Feature','Dizi','Primer','gRNA','Enzim'];
+  for(i=0;i<tb.length;i++) tb[i].lastChild.textContent=T(names[i]);
+  var sg=document.querySelectorAll('#mapseg button');
+  if(sg.length){ sg[0].textContent=T('Dairesel'); sg[1].textContent=T('Lineer'); }
+  var qm=document.querySelectorAll('#qmode button');
+  if(qm.length>=4){ qm[0].textContent=T('Oto'); qm[2].textContent=T('Protein'); qm[3].textContent=T('Enzim'); }
+  document.getElementById('sheetclose').setAttribute('aria-label',T('Kapat'));
 }
-function showInsert(){
-  navTo('showInsert',[]);
-  var h='<h2>'+T('Dizi ekle')+'</h2>';
-  h+='<div class="kv"><span class="k">'+T('Konum')+'</span><span class="v m">'+num(CARET)+' | '+num(CARET+1)+'</span></div>';
-  h+='<label class="fl">'+T('Eklenecek dizi')+'</label><textarea id="insbox" autocapitalize="characters" '+
-     'autocorrect="off" spellcheck="false"></textarea>';
-  h+='<button class="btn" onclick="doInsertAt()">'+T('Ekle')+'</button>';
-  h+='<button class="btn sec" onclick="closeSheet()">'+T('Vazgeç')+'</button>';
-  openSheet(h);
-}
-function doInsertAt(){
-  var v=cleanSeq(document.getElementById('insbox').value);
-  if(!v){closeSheet();return;}
-  editSeq(CARET,CARET,v); closeSheet();
-}
-function showProt(s){
-  navTo('showProt',[s]);
-  var h='<h2>'+T('Seçimin çevirisi')+'</h2>';
-  h+='<div class="kv"><span class="k">'+T('Uzunluk')+'</span><span class="v">'+num(s.length)+' bp</span></div>';
-  for(var f=0;f<3;f++){
-    h+='<div class="note">'+T('Çerçeve ')+'+'+(f+1)+'</div><div class="seqblock">'+translate(s.slice(f))+'</div>';}
-  var r=rc(s);
-  for(var g=0;g<3;g++){
-    h+='<div class="note">'+T('Çerçeve ')+'−'+(g+1)+'</div><div class="seqblock">'+translate(r.slice(g))+'</div>';}
-  openSheet(h);
-}
-function showRange(){
-  navTo('showRange',[]);
-  var h='<h2>'+T('Aralık seç')+'</h2>';
-  h+='<div class="note">İki ucu da yazın (1 tabanlı, her iki uç dahil). '+
-     'Dizide uzun basıp sürükleyerek ya da seçimin uçlarındaki mavi tutamaçları çekerek de seçebilirsiniz.</div>';
-  var dA=SEL?SEL.a+1:((CARET!==null&&CARET!==undefined)?CARET+1:1);
-  var dB=SEL?SEL.b:((CARET!==null&&CARET!==undefined)?Math.min(P.len,CARET+30):1);
-  h+='<label class="fl">'+T('Başlangıç')+'</label><input class="inp" id="rgA" inputmode="numeric" value="'+dA+'">';
-  h+='<label class="fl">'+T('Bitiş')+'</label><input class="inp" id="rgB" inputmode="numeric" value="'+dB+'">';
-  h+='<button class="btn" onclick="doRange()">'+T('Seç')+'</button>';
-  h+='<button class="btn sec" onclick="closeSheet()">'+T('Vazgeç')+'</button>';
-  openSheet(h);
-}
-function doRange(){
-  var a=parseInt(document.getElementById('rgA').value,10),
-      b=parseInt(document.getElementById('rgB').value,10);
-  if(!isFinite(a)||!isFinite(b))return;
-  if(b<a){var t=a;a=b;b=t;}
-  a=Math.max(1,Math.min(P.len,a)); b=Math.max(1,Math.min(P.len,b));
-  setSel(a-1,b); closeSheet(); setTab('seq');
-  setTimeout(function(){scrollSeqTo(a-1);},60);
-}
-function showAddFeature(){
-  navTo('showAddFeature',[]);
-  var h='<h2>'+T('Feature ekle')+'</h2>';
-  h+='<div class="kv"><span class="k">'+T('Konum')+'</span><span class="v m">'+num(SEL.a+1)+'–'+num(SEL.b)+
-      ' ('+num(SEL.b-SEL.a)+' bp)</span></div>';
-  h+='<label class="fl">'+T('Ad')+'</label><input class="inp" id="nfname" placeholder="örn. my_promoter">';
-  h+='<label class="fl">'+T('Tip')+'</label><select class="inp" id="nftype">';
-  for(var i=0;i<FTYPES.length;i++) h+='<option value="'+FTYPES[i]+'">'+FTYPES[i]+'</option>';
-  h+='</select>';
-  h+='<label class="fl">'+T('İplik')+'</label><select class="inp" id="nfstrand">'+
-     '<option value="1">'+T('düz (→)')+'</option><option value="-1">'+T('ters (←)')+'</option></select>';
-  h+='<label class="fl">'+T('Not (isteğe bağlı)')+'</label><input class="inp" id="nfnote">';
-  h+='<button class="btn" onclick="doAddFeature()">'+T('Ekle')+'</button>';
-  h+='<button class="btn sec" onclick="closeSheet()">'+T('Vazgeç')+'</button>';
-  openSheet(h);
-  setTimeout(function(){var el=document.getElementById('nfname'); if(el)el.focus();},250);
-}
-function doAddFeature(){
-  var nm=(document.getElementById('nfname').value||'').trim()||'yeni feature';
-  addFeature(nm, document.getElementById('nftype').value,
-    +document.getElementById('nfstrand').value, SEL.a, SEL.b,
-    (document.getElementById('nfnote').value||'').trim());
-  closeSheet();
-}
-function showEdit(){
-  navTo('showEdit',[]);
-  var s=selSeq();
-  var h='<h2>'+T('Diziyi düzenle')+'</h2>';
-  h+='<div class="kv"><span class="k">'+T('Seçim')+'</span><span class="v m">'+num(SEL.a+1)+'–'+num(SEL.b)+
-      ' · '+num(s.length)+' bp</span></div>';
-  h+='<div class="note">Aşağıdaki dizi seçilen bölgenin yerine yazılır. Kutuyu boşaltıp '+
-     '<b>Uygula</b> derseniz bölge silinir. Tüm feature koordinatları otomatik kayar.</div>';
-  h+='<label class="fl">'+T('Yeni dizi')+'</label><textarea id="editbox" autocapitalize="characters" '+
-     'autocorrect="off" spellcheck="false">'+esc(s)+'</textarea>';
-  h+='<button class="btn" onclick="doEdit()">'+T('Uygula')+'</button>';
-  h+='<button class="btn sec" onclick="doInsert()">'+T('Seçimin başına ekle')+'</button>';
-  h+='<button class="btn dng" onclick="doDelete()">'+T('Seçilen bölgeyi sil')+'</button>';
-  h+='<button class="btn sec" onclick="closeSheet()">'+T('Vazgeç')+'</button>';
-  openSheet(h);
-}
-function doEdit(){ var v=document.getElementById('editbox').value; editSeq(SEL.a,SEL.b,v); closeSheet(); }
-function doInsert(){ var v=cleanSeq(document.getElementById('editbox').value);
-  if(!v){closeSheet();return;} editSeq(SEL.a,SEL.a,v); closeSheet(); }
-function doDelete(){ editSeq(SEL.a,SEL.b,''); closeSheet(); }
+
+/* ---------- durum ---------- */
+var P=null, selected=null, mapMode='circ';
+var SEL=null;                       /* {a,b} 0-tabanlı, a dahil, b hariç */
+var CARET=null;                     /* iki baz arasındaki imleç (0..len) */
+var UNDO=[];
+var hits=[], hitIdx=-1, qMode='auto';
+var linView={c:0,n:0};              /* lineer: merkez bp, ekrandaki bp sayısı */
+var cirView={s:1,bp:1};             /* dairesel: ölçek ve odaklanılan baz */
+
+function esc(s){return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;')
+  .replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#39;');}
+function trunc(s,n){s=String(s);return s.length>n?s.slice(0,n-1)+'…':s;}
+function num(n){return Number(n).toLocaleString(LANG==='en'?'en-US':'tr');}
+function gcL(v){ return LANG==='en' ? 'GC '+v+'%' : 'GC %'+v; }
+function cleanSeq(s){return s.replace(/[^A-Za-z]/g,'').toUpperCase();}
 
 /* ==================================================================
-   HARİTA — ortak
+   AYRIŞTIRICILAR
    ================================================================== */
-function lanesOf(feats,L){
-  var sorted=feats.slice().sort(function(a,b){return (b.end-b.start)-(a.end-a.start);});
-  var lanes=[];
-  for(var i=0;i<sorted.length;i++){
-    var f=sorted[i],placed=false;
-    for(var l=0;l<lanes.length;l++){
-      var ok=true;
-      for(var j=0;j<lanes[l].length;j++){
-        var g=lanes[l][j];
-        if(f.start<=g.end+Math.max(60,L*0.012)&&f.end>=g.start-Math.max(60,L*0.012)){ok=false;break;}}
-      if(ok){lanes[l].push(f);f.lane=l;placed=true;break;}}
-    if(!placed){lanes.push([f]);f.lane=lanes.length-1;}}
-  return Math.min(lanes.length,5);
+function parseFasta(txt){
+  var lines=txt.split(/\r?\n/),name='',buf=[];
+  for(var i=0;i<lines.length;i++){var l=lines[i];
+    if(l[0]==='>'){ if(name||buf.length)break; name=l.slice(1).trim(); }
+    else buf.push(l);}
+  var seq=cleanSeq(buf.join(''));
+  if(!seq) throw new Error('FASTA içinde dizi bulunamadı.');
+  return {name:name||'Adsız dizi',seq:seq,circular:false,features:[],source:'FASTA'};
 }
-function niceStep(L){
-  var target=L/8,pows=[1,2,5];
-  for(var e=0;e<9;e++)for(var i=0;i<3;i++){var v=pows[i]*Math.pow(10,e); if(v>=target)return v;}
-  return 1000;
-}
-function pol(cx,cy,r,a){return [cx+r*Math.sin(a),cy-r*Math.cos(a)];}
 
-/* ---------- DAİRESEL ---------- */
-function ribbon(cx,cy,rO,rI,a0,a1,dir){
-  var span=a1-a0, head=Math.min(Math.abs(span)*0.35,0.10);
-  if(span<0.004){a1=a0+0.004;span=0.004;head=0;}
-  var rM=(rO+rI)/2,d;
-  if(dir===1&&head>0){
-    var ab=a1-head,p1=pol(cx,cy,rO,a0),p2=pol(cx,cy,rO,ab),p3=pol(cx,cy,rM,a1),
-        p4=pol(cx,cy,rI,ab),p5=pol(cx,cy,rI,a0),la=(ab-a0)>Math.PI?1:0;
-    d='M'+p1[0].toFixed(2)+','+p1[1].toFixed(2)+'A'+rO+','+rO+' 0 '+la+' 1 '+p2[0].toFixed(2)+','+p2[1].toFixed(2)+
-      'L'+p3[0].toFixed(2)+','+p3[1].toFixed(2)+'L'+p4[0].toFixed(2)+','+p4[1].toFixed(2)+
-      'A'+rI+','+rI+' 0 '+la+' 0 '+p5[0].toFixed(2)+','+p5[1].toFixed(2)+'Z';
-  } else if(dir===-1&&head>0){
-    var aa=a0+head,q1=pol(cx,cy,rO,a1),q2=pol(cx,cy,rO,aa),q3=pol(cx,cy,rM,a0),
-        q4=pol(cx,cy,rI,aa),q5=pol(cx,cy,rI,a1),lb=(a1-aa)>Math.PI?1:0;
-    d='M'+q1[0].toFixed(2)+','+q1[1].toFixed(2)+'A'+rO+','+rO+' 0 '+lb+' 0 '+q2[0].toFixed(2)+','+q2[1].toFixed(2)+
-      'L'+q3[0].toFixed(2)+','+q3[1].toFixed(2)+'L'+q4[0].toFixed(2)+','+q4[1].toFixed(2)+
-      'A'+rI+','+rI+' 0 '+lb+' 1 '+q5[0].toFixed(2)+','+q5[1].toFixed(2)+'Z';
-  } else {
-    var r1=pol(cx,cy,rO,a0),r2=pol(cx,cy,rO,a1),r3=pol(cx,cy,rI,a1),r4=pol(cx,cy,rI,a0),
-        lc=span>Math.PI?1:0;
-    d='M'+r1[0].toFixed(2)+','+r1[1].toFixed(2)+'A'+rO+','+rO+' 0 '+lc+' 1 '+r2[0].toFixed(2)+','+r2[1].toFixed(2)+
-      'L'+r3[0].toFixed(2)+','+r3[1].toFixed(2)+'A'+rI+','+rI+' 0 '+lc+' 0 '+r4[0].toFixed(2)+','+r4[1].toFixed(2)+'Z';
+function parseLoc(str){
+  var strand=1; str=str.replace(/\s+/g,'');
+  if(/^complement\(/.test(str)){strand=-1;str=str.slice(11,-1);}
+  if(/^(join|order)\(/.test(str)) str=str.replace(/^(join|order)\(/,'').replace(/\)$/,'');
+  var segs=[],depth=0,cur='';
+  for(var i=0;i<str.length;i++){var c=str[i];
+    if(c==='(')depth++; if(c===')')depth--;
+    if(c===','&&depth===0){segs.push(cur);cur='';}else cur+=c;}
+  if(cur)segs.push(cur);
+  var parts=[];
+  for(var j=0;j<segs.length;j++){var s=segs[j];
+    if(/^complement\(/.test(s)){strand=-1;s=s.slice(11,-1);}
+    var m=s.match(/<?(\d+)\.\.>?(\d+)/);
+    if(m){parts.push([+m[1],+m[2]]);continue;}
+    var m2=s.match(/^<?(\d+)>?$/); if(m2)parts.push([+m2[1],+m2[1]]);}
+  if(!parts.length)return null;
+  var lo=parts[0][0],hi=parts[0][1];
+  for(var k=1;k<parts.length;k++){if(parts[k][0]<lo)lo=parts[k][0];if(parts[k][1]>hi)hi=parts[k][1];}
+  return {start:lo,end:hi,strand:strand,parts:parts};
+}
+
+function parseGenBank(txt){
+  var lines=txt.split(/\r?\n/),name='',def='',circular=false,feats=[],seq='',mode='',cur=null,curQual=null;
+  for(var i=0;i<lines.length;i++){
+    var L=lines[i];
+    if(/^LOCUS/.test(L)){var m=L.match(/^LOCUS\s+(\S+)/); if(m)name=m[1];
+      if(/\bcircular\b/i.test(L))circular=true; continue;}
+    if(/^DEFINITION/.test(L)){def=L.slice(12).trim();continue;}
+    if(/^FEATURES/.test(L)){mode='feat';continue;}
+    if(/^ORIGIN/.test(L)){if(cur)feats.push(cur);cur=null;mode='seq';continue;}
+    if(/^\/\//.test(L)){mode='';continue;}
+    if(/^(BASE COUNT|CONTIG)/.test(L)){if(cur){feats.push(cur);cur=null;}mode='';continue;}
+    if(mode==='feat'){
+      if(/^\s{1,10}\S/.test(L)&&!/^\s{10,}/.test(L)){
+        var fm=L.match(/^\s{1,10}(\S+)\s+(.+)$/);
+        if(fm){ if(cur)feats.push(cur);
+          cur={type:fm[1],locStr:fm[2].trim(),qual:{}}; curQual=null;
+          while(/,\s*$/.test(cur.locStr)||(cur.locStr.split('(').length!==cur.locStr.split(')').length)){
+            if(i+1>=lines.length)break;
+            var nx=lines[i+1];
+            if(/^\s{21}[^\/]/.test(nx)){cur.locStr+=nx.trim();i++;}else break;}}
+        continue;}
+      if(!cur)continue;
+      var t=L.trim();
+      if(t[0]==='/'){
+        var qm=t.match(/^\/([^=]+)=?"?([\s\S]*?)"?$/);
+        if(qm){ curQual=qm[1]; var val=qm[2]||'';
+          if(/^\/[^=]+="/.test(t)&&!/"$/.test(t)){
+            val=t.slice(t.indexOf('"')+1);
+            while(i+1<lines.length){ i++; var c2=lines[i];
+              if(/"\s*$/.test(c2)){val+=' '+c2.trim().replace(/"\s*$/,'');break;}
+              val+=' '+c2.trim();}}
+          cur.qual[curQual]=(cur.qual[curQual]?cur.qual[curQual]+' ':'')+val;}
+      } else if(curQual) cur.qual[curQual]+=' '+t;
+      continue;}
+    if(mode==='seq') seq+=L.replace(/[^A-Za-z]/g,'');
   }
-  return d;
-}
-
-/* ---- haritada gösterilecek enzimler ---- */
-var MAPENZ=[];
-try{ var _me=JSON.parse(localStorage.getItem('plazmit:mapenz')||'[]'); if(_me&&_me.length) MAPENZ=_me; }catch(e){}
-function saveMapEnz(){ try{ localStorage.setItem('plazmit:mapenz',JSON.stringify(MAPENZ)); }catch(e){} }
-function toggleMapEnz(n){
-  var i=MAPENZ.indexOf(n);
-  if(i>=0) MAPENZ.splice(i,1); else { if(MAPENZ.length>=12) MAPENZ.shift(); MAPENZ.push(n); }
-  saveMapEnz(); renderMap();
-  if(sheet&&sheet.classList.contains('on')) showMapEnz();
-}
-/* harita için kesim noktaları: [{name,pos}] */
-function mapCuts(){
+  if(cur)feats.push(cur);
+  seq=seq.toUpperCase();
+  if(!seq) throw new Error('GenBank dosyasında ORIGIN dizisi yok.');
   var out=[];
-  for(var i=0;i<MAPENZ.length;i++){
-    var ps=cutPositions(MAPENZ[i]);
-    for(var j=0;j<ps.length;j++) out.push({name:MAPENZ[i],pos:ps[j]});
-  }
-  out.sort(function(a,b){return a.pos-b.pos;});
-  return out;
+  for(var f=0;f<feats.length;f++){
+    var ft=feats[f]; if(ft.type==='source')continue;
+    var loc=parseLoc(ft.locStr); if(!loc)continue;
+    var q=ft.qual;
+    var lbl=q.gene||q.label||q.product||q.standard_name||q.note||q.bound_moiety||ft.type;
+    lbl=String(lbl).replace(/\s+/g,' ').trim(); if(lbl.length>42)lbl=lbl.slice(0,40)+'…';
+    out.push({name:lbl,type:ft.type,start:loc.start,end:loc.end,strand:loc.strand,
+      parts:loc.parts,color:(q.ApEinfo_fwdcolor||'').trim().replace(/"/g,'')||null,
+      qual:q,origin:'file'});}
+  return {name:name||def||'GenBank',seq:seq,circular:circular,features:out,source:'GenBank'};
 }
-function showMapEnz(){
-  navTo('showMapEnz',[]);
-  if(!P){ sheetError(T('Önce bir dizi açın.')); return; }
-  var cs=cutSites().filter(function(e){return e.n>0&&e.n<=6;});
-  var h='<h2>'+T('Haritada enzim göster')+'</h2>';
-  h+='<div class="note">'+T('En çok 12 enzim. Kesim noktaları dairesel ve lineer haritada işaretlenir.')+'</div>';
-  h+='<div class="enzpick scrollbox">';
-  for(var i=0;i<cs.length;i++){
-    var e=cs[i], on=MAPENZ.indexOf(e.name)>=0;
-    h+='<button class="chip'+(on?' on':'')+'" onclick="toggleMapEnz(\''+e.name+'\')">'+
-       e.name+'<em>'+e.n+'</em></button>';
+
+function parseSnapGene(buf){
+  var dv=new DataView(buf),u8=new Uint8Array(buf),p=0,seq=null,circular=false,
+      xmlFeat=null,xmlNotes=null,xmlPrim=null,dec=new TextDecoder('utf-8'),guard=0;
+  while(p+5<=buf.byteLength&&guard++<4000){
+    var type=u8[p],len=dv.getUint32(p+1,false); p+=5;
+    if(len<0||p+len>buf.byteLength)break;
+    var pay=u8.subarray(p,p+len);
+    if(type===0){ circular=(pay[0]&1)===1;
+      seq=dec.decode(pay.subarray(1)).toUpperCase().replace(/[^A-Z]/g,''); }
+    else if(type===10) xmlFeat=dec.decode(pay);
+    else if(type===5) xmlPrim=dec.decode(pay);
+    else if(type===6) xmlNotes=dec.decode(pay);
+    p+=len;}
+  if(!seq||seq.length<10) throw new Error('SnapGene dosyasından dizi okunamadı.');
+  if(!/^[ACGTNRYSWKMBDHV]+$/.test(seq)) throw new Error('SnapGene dizisi tanınamadı.');
+  var name='SnapGene';
+  if(xmlNotes){try{var nd=new DOMParser().parseFromString(xmlNotes,'text/xml');
+    var cd=nd.getElementsByTagName('CustomMapLabel')[0]||nd.getElementsByTagName('Description')[0];
+    if(cd&&cd.textContent)name=cd.textContent.trim();}catch(e){}}
+  var feats=[];
+  if(xmlFeat){try{
+    var doc=new DOMParser().parseFromString(xmlFeat,'text/xml'),fs=doc.getElementsByTagName('Feature');
+    for(var i=0;i<fs.length;i++){
+      var F=fs[i],segs=F.getElementsByTagName('Segment'),lo=Infinity,hi=-Infinity,col=null,parts=[];
+      for(var s=0;s<segs.length;s++){
+        var r=segs[s].getAttribute('range'); if(!r)continue;
+        var ab=r.split('-'),a=+ab[0],b=+ab[1];
+        if(!isFinite(a)||!isFinite(b))continue;
+        parts.push([a,b]); if(a<lo)lo=a; if(b>hi)hi=b;
+        if(!col)col=segs[s].getAttribute('color');}
+      if(!isFinite(lo)||lo<1||hi>seq.length)continue;
+      var ty=F.getAttribute('type')||'misc_feature'; if(ty==='source')continue;
+      feats.push({name:F.getAttribute('name')||ty,type:ty,start:lo,end:hi,
+        strand:F.getAttribute('directionality')==='2'?-1:1,parts:parts,color:col,qual:{},origin:'file'});}
+  }catch(e){}}
+  /* Primerler kendi bloğunda (5) tutulur, feature bloğunda değil.
+     Her primerin tam dizisi ile bağlanma yerleri ayrı ayrı verilir; aynı yer
+     bir de simplified="1" ile tekrarlanır, onu eliyoruz. Bağlanma yeri hiç
+     kayıtlı değilse diziden kendimiz buluyoruz.                               */
+  var nPrim=0, nFound=0;
+  if(xmlPrim){try{
+    var pdoc=new DOMParser().parseFromString(xmlPrim,'text/xml');
+    var ps=pdoc.getElementsByTagName('Primer');
+    for(var pi=0;pi<ps.length;pi++){
+      var PR=ps[pi];
+      var pname=PR.getAttribute('name')||('primer '+(pi+1));
+      var pseq=(PR.getAttribute('sequence')||'').toUpperCase().replace(/[^ACGTNRYSWKMBDHV]/g,'');
+      var pdesc=PR.getAttribute('description')||'';
+      var pcol=PR.getAttribute('color')||null;
+      nPrim++;
+      var bs=PR.getElementsByTagName('BindingSite'), seen={}, placed=0;
+      for(var bi=0;bi<bs.length;bi++){
+        var B=bs[bi], loc=B.getAttribute('location');
+        if(!loc) continue;
+        var mm=loc.split('-'), a=parseInt(mm[0],10), b2=parseInt(mm[1],10);
+        if(!isFinite(a)||!isFinite(b2)) continue;
+        a+=1; b2+=1;                                   /* SnapGene 0-tabanlı */
+        if(a<1||b2>seq.length||b2<a) continue;
+        var key=a+'-'+b2;
+        if(seen[key]) continue;                        /* simplified kopyası */
+        seen[key]=1;
+        var st=(B.getAttribute('boundStrand')==='1')?-1:1;
+        var tmv=B.getAttribute('meltingTemperature');
+        feats.push({name:pname,type:'primer_bind',start:a,end:b2,strand:st,
+          parts:[[a,b2]],color:pcol,origin:'primer',primerSeq:pseq,
+          qual:(pdesc?{note:pdesc}:{}),
+          desc:(pseq&&pseq.length>(b2-a+1)?(pseq.length-(b2-a+1))+' nt 5\u2032 '+T('kuyruk'):'')+
+               (tmv?(pdesc||pseq?' · ':'')+'Tm '+tmv+'\u00b0C':'')});
+        placed++; nFound++;
+      }
+      /* bağlanma yeri yoksa kendimiz arayalım */
+      if(!placed&&pseq.length>=12){
+        var hit=null;
+        for(var n2=pseq.length;n2>=12&&!hit;n2--){
+          var sub=pseq.slice(pseq.length-n2), at=seq.indexOf(sub);
+          if(at>=0){ hit={at:at,n:n2,st:1}; break; }
+          var subR=pseq.slice(0,n2), atR=seq.indexOf(rc(subR));
+          if(atR>=0){ hit={at:atR,n:n2,st:-1}; }
+        }
+        if(hit){
+          feats.push({name:pname,type:'primer_bind',start:hit.at+1,end:hit.at+hit.n,
+            strand:hit.st,parts:[[hit.at+1,hit.at+hit.n]],color:pcol,origin:'primer',
+            primerSeq:pseq,qual:(pdesc?{note:pdesc}:{}),
+            desc:T('bağlanma yeri dosyada yoktu, dizide bulundu')});
+          nFound++;
+        } else {
+          feats.push({name:pname,type:'primer_bind',start:1,end:Math.min(seq.length,pseq.length),
+            strand:1,parts:[[1,Math.min(seq.length,pseq.length)]],color:pcol,origin:'primer',
+            primerSeq:pseq,unbound:true,qual:(pdesc?{note:pdesc}:{}),
+            desc:T('bu dizide bağlanmıyor')});
+        }
+      }
+    }
+  }catch(e){}}
+  feats.sort(function(a,b){return a.start-b.start;});
+  return {name:name,seq:seq,circular:circular,features:feats,
+          source:'SnapGene (.dna)'+(nPrim?' · '+nPrim+' '+T('primer'):'')};
+}
+
+/* ==================================================================
+   OTOMATİK ANNOTASYON
+   ================================================================== */
+function findAll(h,n){var o=[],i=h.indexOf(n);while(i!==-1){o.push(i);i=h.indexOf(n,i+1);}return o;}
+
+/* ---- kullanıcının kendi feature kütüphanesi ----
+   Laboratuvarın tekrar kullandığı elementler: seçimden ekle, otomatik tanımada kullanılsın. */
+var MYLIB=[];
+try{ MYLIB=JSON.parse(localStorage.getItem('plazmit:mylib')||'[]')||[]; }catch(e){ MYLIB=[]; }
+function saveMyLib(){ try{ localStorage.setItem('plazmit:mylib',JSON.stringify(MYLIB)); }catch(e){} }
+function allLibrary(){ return LIBRARY.concat(MYLIB); }
+function showMyLib(){
+  navTo('showMyLib',[]);
+  var h='<h2>'+T('Feature kütüphanem')+'</h2>';
+  h+='<div class="note">'+T('Buraya eklediğiniz diziler, yeni bir plazmit açtığınızda otomatik olarak tanınır. Cihazınızda saklanır.')+'</div>';
+  if(SEL&&SEL.b>SEL.a){
+    h+='<label class="fl">'+T('Seçili bölgeden ekle')+'</label>';
+    h+='<div class="kv"><span class="k">'+T('Konum')+'</span><span class="v m">'+num(SEL.a+1)+'–'+num(SEL.b)+
+       ' · '+num(SEL.b-SEL.a)+' bp</span></div>';
+    h+='<input class="inp" id="mlName" placeholder="'+T('element adı')+'">';
+    h+='<select class="inp" id="mlType">'+
+       ['CDS','promoter','terminator','misc_feature','rep_origin','LTR','polyA_signal','primer_bind','regulatory']
+       .map(function(t){return '<option>'+t+'</option>';}).join('')+'</select>';
+    h+='<button class="btn" onclick="addMyLib()">'+T('Kütüphaneye ekle')+'</button>';
+  } else {
+    h+='<div class="note">'+T('Dizi sekmesinde bir bölge seçerseniz buradan kütüphaneye ekleyebilirsiniz.')+'</div>';
   }
-  h+='</div>';
-  if(MAPENZ.length) h+='<button class="btn sec" onclick="MAPENZ=[];saveMapEnz();renderMap();showMapEnz()">'+
-     T('Hepsini kaldır')+'</button>';
-  h+='<button class="btn sec" onclick="MAPENZ=cutSites().filter(function(e){return e.n===1;}).slice(0,12).map(function(e){return e.name;});saveMapEnz();renderMap();showMapEnz()">'+
-     T('Tek kesenleri göster')+'</button>';
+  if(MYLIB.length){
+    h+='<label class="fl">'+T('Kayıtlı elementler')+' ('+MYLIB.length+')</label>';
+    for(var i=0;i<MYLIB.length;i++){
+      h+='<div class="rec"><div class="rn">'+esc(MYLIB[i].name)+'</div>'+
+         '<div class="rm">'+MYLIB[i].type+' · '+num(MYLIB[i].seq.length)+' bp</div>'+
+         '<button class="rx" onclick="delMyLib('+i+')" aria-label="'+T('kaldır')+'">✕</button></div>';
+    }
+    h+='<button class="btn sec" onclick="reAnnotate()">'+T('Bu diziyi yeniden tanı')+'</button>';
+  }
   openSheet(h);
 }
-/* Şerit renginin üstünde okunur mürekkep rengi (WCAG göreli parlaklık) */
-function labelInk(hex){
-  var h=String(hex||'').replace('#','');
-  if(h.length===3) h=h[0]+h[0]+h[1]+h[1]+h[2]+h[2];
-  if(h.length<6) return '#101820';
-  function ch(v){ v/=255; return v<=0.03928? v/12.92 : Math.pow((v+0.055)/1.055,2.4); }
-  var r=parseInt(h.slice(0,2),16), g=parseInt(h.slice(2,4),16), b=parseInt(h.slice(4,6),16);
-  var lum=0.2126*ch(r)+0.7152*ch(g)+0.0722*ch(b);
-  return lum>0.45?'#101820':'#ffffff';
+function addMyLib(){
+  var nm=(document.getElementById('mlName').value||'').trim();
+  if(!nm){ sheetError(T('Bir ad girin.')); return; }
+  var sq=P.seq.slice(SEL.a,SEL.b);
+  if(sq.length<12){ sheetError(T('En az 12 baz seçin.')); return; }
+  if(MYLIB.length>=60) MYLIB.shift();
+  MYLIB.push({name:nm,type:document.getElementById('mlType').value,
+              desc:T('kendi kütüphanem'),seq:sq});
+  saveMyLib(); showMyLib();
 }
-function drawCircular(){
-  var L=P.len,W=400,H=400,cx=200,cy=203,R=112,Z=cirView.s;
-  var nl=lanesOf(P.features,L), th=Math.max(7,13-nl);
-  /* Z>1 iken odak baz görüntünün ortasına gelsin */
-  var tx=0,ty=0;
-  if(Z>1.02){
-    var fa=(((cirView.bp-1)%L+L)%L/L)*2*Math.PI, fp=pol(cx,cy,R,fa);
-    tx=-Z*(fp[0]-cx); ty=-Z*(fp[1]-cy);
+function delMyLib(i){ MYLIB.splice(i,1); saveMyLib(); showMyLib(); }
+function reAnnotate(){
+  if(!P) return;
+  snapshot();
+  var keep=P.features.filter(function(f){return f.origin!=='auto';});
+  var before=P.features.length;
+  P.features=keep.concat(autoAnnotate(P.seq,P.circular));
+  P.autoAnnotated=true;
+  hist(T('Otomatik anotasyon yenilendi'), before+' → '+P.features.length+' feature');
+  closeSheet(); renderAll(); save();
+}
+function autoAnnotate(seq,circular){
+  var found=[],dbl=circular?seq+seq:seq,L=seq.length;
+  function push(nm,ty,desc,s,e,st){
+    if(s>L)return;
+    found.push({name:nm,type:ty,start:s,end:e>L?e-L:e,strand:st,
+      parts:[[s,e>L?L:e]],qual:{note:desc},origin:'auto'});}
+  var LIB=allLibrary(), nUser=MYLIB.length, nBuilt=LIBRARY.length;
+  for(var i=0;i<LIB.length;i++){
+    var lib=LIB[i],probes=[{s:lib.seq,st:1},{s:rc(lib.seq),st:-1}],done=false;
+    for(var k=0;k<2;k++){
+      var pos=findAll(dbl,probes[k].s);
+      for(var j=0;j<pos.length;j++){ if(pos[j]>=L)continue;
+        push(lib.name,lib.type,lib.desc,pos[j]+1,pos[j]+lib.seq.length,probes[k].st); done=true;}
+      if(pos.length)break;}
+    if(done||lib.seq.length<80)continue;
+    for(var k2=0;k2<2;k2++){
+      var full=probes[k2].s,head=full.slice(0,28),tail=full.slice(-28);
+      var hp=dbl.indexOf(head),tp=dbl.indexOf(tail);
+      if(hp!==-1&&tp!==-1&&tp>hp){
+        var span=tp+28-hp;
+        if(Math.abs(span-full.length)<=Math.max(30,full.length*0.08)&&hp<L){
+          push(lib.name+' (kısmi)',lib.type,lib.desc,hp+1,hp+span,probes[k2].st); break;}}}}
+  var orfs=[];
+  for(var strand=0;strand<2;strand++){
+    var s2=strand===0?dbl:rc(dbl);
+    for(var frame=0;frame<3;frame++){
+      var prot=translate(s2.slice(frame)),re=/M[^*]{149,}\*/g,m;
+      while((m=re.exec(prot))!==null){
+        var st0=frame+m.index*3,en0=frame+re.lastIndex*3,a,b;
+        if(strand===0){a=st0+1;b=en0;}else{a=s2.length-en0+1;b=s2.length-st0;}
+        if(a<=L) orfs.push({a:a,b:b,st:strand===0?1:-1,aa:m[0].length-1});
+        re.lastIndex=m.index+3;}}}
+  orfs.sort(function(x,y){return y.aa-x.aa;});
+  var kept=[];
+  for(var o=0;o<orfs.length;o++){
+    var O=orfs[o],clash=false,n;
+    for(n=0;n<found.length;n++)
+      if(O.a<found[n].end+1&&O.b>found[n].start-1&&
+         Math.min(O.b,found[n].end)-Math.max(O.a,found[n].start)>(O.b-O.a)*0.4){clash=true;break;}
+    if(!clash) for(n=0;n<kept.length;n++) if(O.a<kept[n].b&&O.b>kept[n].a){clash=true;break;}
+    if(clash)continue;
+    kept.push(O); if(kept.length>8)break;}
+  for(var q=0;q<kept.length;q++)
+    push('ORF '+kept[q].aa+' aa','ORF','Otomatik bulunan açık okuma çerçevesi',kept[q].a,kept[q].b,kept[q].st);
+  found.sort(function(x,y){return x.start-y.start;});
+  /* aynı aralığı kaplayan kopyaları ele: kullanıcı kütüphanesi öncelikli */
+  var seen={}, uniq=[];
+  for(var z=found.length-1;z>=0;z--){
+    var g=found[z], key=g.start+':'+g.end+':'+g.strand;
+    if(seen[key]) continue;
+    seen[key]=1; uniq.unshift(g);
   }
-  var s=[];
-  s.push('<svg viewBox="0 0 '+W+' '+H+'" xmlns="http://www.w3.org/2000/svg">');
-  s.push('<g transform="translate('+tx.toFixed(1)+','+ty.toFixed(1)+') '+
-         'translate('+cx+','+cy+') scale('+Z.toFixed(3)+') translate('+(-cx)+','+(-cy)+')">');
-  s.push('<circle cx="'+cx+'" cy="'+cy+'" r="'+R+'" fill="none" stroke="#39434e" stroke-width="'+(2.5/Z)+'"/>');
+  found=uniq;
+  return found;
+}
 
-  var step=niceStep(L), laneDepth=nl*(th+2.5), tickR=Math.max(52,R-laneDepth-12);
-  for(var t=0;t<L;t+=step){
-    var a=(t/L)*2*Math.PI,p1=pol(cx,cy,R-4/Z,a),p2=pol(cx,cy,R+4/Z,a);
-    s.push('<line x1="'+p1[0].toFixed(1)+'" y1="'+p1[1].toFixed(1)+'" x2="'+p2[0].toFixed(1)+'" y2="'+
-      p2[1].toFixed(1)+'" stroke="#4a5663" stroke-width="'+(1/Z)+'"/>');
-    if(t>0&&Z<3){ var pt=pol(cx,cy,tickR,a);
-      s.push('<text x="'+pt[0].toFixed(1)+'" y="'+(pt[1]+3).toFixed(1)+'" fill="#5f6d7a" font-size="8" '+
-        'text-anchor="middle">'+(t>=1000?(t/1000)+'k':t)+'</text>');}}
-  var o1=pol(cx,cy,R-9/Z,0),o2=pol(cx,cy,R+9/Z,0);
-  s.push('<line x1="'+o1[0]+'" y1="'+o1[1].toFixed(1)+'" x2="'+o2[0]+'" y2="'+o2[1].toFixed(1)+
-    '" stroke="#8d9aa7" stroke-width="'+(1.6/Z)+'"/>');
-  if(Z<3){
-    s.push('<text x="'+cx+'" y="'+(cy-R-13)+'" fill="#8d9aa7" font-size="9" text-anchor="middle">1</text>');
-    s.push('<text x="'+cx+'" y="'+(cy+2)+'" fill="#e8edf2" font-size="15" font-weight="600" text-anchor="middle">'+
-      num(L)+' bp</text>');
-    s.push('<text x="'+cx+'" y="'+(cy+17)+'" fill="#5f6d7a" font-size="9.5" text-anchor="middle">'+
-      T(P.circular?'dairesel':'lineer')+'</text>');}
-
-  /* yeterince yakınlaşınca baz harfleri — feature'lardan sonra basılır */
-  var arcPerBase=(2*Math.PI*R*Z)/L, letterLayer='';
-  if(arcPerBase>4.5){
-    var centerBp=cirView.bp, half=Math.min(400,Math.ceil((W/arcPerBase)*0.75));
-    var lo=centerBp-half, hi=centerBp+half;
-    for(var q=lo;q<=hi;q++){
-      var idx=((q-1)%L+L)%L, base=P.seq[idx];
-      var ang=(idx/L)*2*Math.PI;
-      var deg=(ang*180/Math.PI), fsz=(Math.min(10,arcPerBase*1.25)/Z).toFixed(4);
-      var pp=pol(cx,cy,R+6/Z,ang);
-      var pq=pol(cx,cy,R-6/Z,ang);
-      letterLayer+='<text x="'+pp[0].toFixed(2)+'" y="'+pp[1].toFixed(2)+'" fill="#e8edf2" font-size="'+fsz+
-        '" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" '+
-        'transform="rotate('+deg.toFixed(1)+','+pp[0].toFixed(2)+','+pp[1].toFixed(2)+')">'+base+'</text>';
-      letterLayer+='<text x="'+pq[0].toFixed(2)+'" y="'+pq[1].toFixed(2)+'" fill="#7b8894" font-size="'+fsz+
-        '" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" '+
-        'transform="rotate('+deg.toFixed(1)+','+pq[0].toFixed(2)+','+pq[1].toFixed(2)+')">'+comp(base)+'</text>';}}
-
-  var labels=[],fs=P.features.slice().sort(function(a,b){return (b.end-b.start)-(a.end-a.start);});
-  for(var i=0;i<fs.length;i++){
-    var f=fs[i],lane=(Z>4?0:Math.min(f.lane||0,4));
-    var rO=R-lane*(th+2.5)+th/2,rI=rO-th;
-    if(Z>4){ rO=R+20/Z; rI=R+13/Z; }   /* harflerin dışında, ekranda sabit kalınlıkta */
-    var a0=((f.start-1)/L)*2*Math.PI,a1=(f.end/L)*2*Math.PI;
-    if(a1<=a0)a1=a0+0.01;
-    var col=colFor(f),idx2=P.features.indexOf(f);
-    s.push('<path class="farc" data-i="'+idx2+'" d="'+ribbon(cx,cy,rO,rI,a0,a1,f.strand)+'" fill="'+col+
-      '" fill-opacity="'+(selected===idx2?1:.86)+'" stroke="'+(selected===idx2?'#fff':'none')+
-      '" stroke-width="'+(1.4/Z)+'"/>');
-    if((f.end-f.start)>L*0.012||Z>1.5)
-      labels.push({i:idx2,a:(a0+a1)/2,txt:trunc(f.name,16),col:col,r:rO,
-                   a0:a0,a1:a1,rm:(rO+rI)/2,th:(rO-rI)});}
-
-  /* enzim kesim işaretleri */
-  var mcs=mapCuts();
-  for(var mi=0;mi<mcs.length;mi++){
-    var ea=((mcs[mi].pos%L)/L)*2*Math.PI;
-    var e1=pol(cx,cy,R+2/Z,ea), e2=pol(cx,cy,R+14/Z,ea);
-    s.push('<line x1="'+e1[0].toFixed(1)+'" y1="'+e1[1].toFixed(1)+'" x2="'+e2[0].toFixed(1)+'" y2="'+
-      e2[1].toFixed(1)+'" stroke="#9fb3c8" stroke-width="'+(1.3/Z)+'"/>');
-    labels.push({i:-1,a:ea,txt:mcs[mi].name+'  '+num(mcs[mi].pos),col:'#6b7885',r:R+16,enz:true});
+/* ==================================================================
+   YÜKLEME / KAYDETME
+   ================================================================== */
+/* ===================== Açık haritalar (sekmeler) =====================
+   P her zaman etkin haritadır; OPEN tüm açık olanları tutar. Sekme değişince
+   görünüm durumu (SEL, zoom, undo) o haritayla birlikte saklanıp geri yüklenir. */
+var OPEN=[], ACTIVE=-1;
+function docState(){
+  return {mapMode:mapMode, linView:linView, cirView:cirView, SEL:SEL, CARET:CARET,
+          UNDO:UNDO, selected:selected};
+}
+function applyDocState(st){
+  st=st||{};
+  mapMode=st.mapMode||'circ';
+  linView=st.linView||{c:P.len/2,n:P.len};
+  cirView=st.cirView||{s:1,bp:1};
+  SEL=st.SEL||null; CARET=(st.CARET===undefined?null:st.CARET);
+  UNDO=st.UNDO||[]; selected=(st.selected===undefined?null:st.selected); try{syncUndo();}catch(e){}
+  hits=[]; hitIdx=-1;
+}
+function sameDoc(a,b){
+  return a&&b&&a.name===b.name&&a.seq.length===b.seq.length&&a.seq===b.seq;
+}
+function openIndexOf(obj){
+  for(var i=0;i<OPEN.length;i++) if(sameDoc(OPEN[i].doc,obj)) return i;
+  return -1;
+}
+function switchDoc(i){
+  if(i===ACTIVE||i<0||i>=OPEN.length) return;
+  if(ACTIVE>=0&&OPEN[ACTIVE]) OPEN[ACTIVE].st=docState();
+  ACTIVE=i; P=OPEN[i].doc;
+  applyDocState(OPEN[i].st);
+  renderAll(); setSelBar(); closeSheet(); renderTabs(); saveOpenNow();
+}
+/* Açık sekmeler yeniden yüklemede de dursun. Diziler büyük olabildiği için
+   kota aşılırsa en eskiden başlayarak kırpılır; hiç sığmazsa yalnız etkin
+   belge saklanır (eski davranış).                                            */
+/* Her düzenlemede bütün açık belgeleri serileştirmek pahalı; bu kayıt bir
+   kurtarma kopyası olduğu için gecikmeli yazıyoruz. Uygulama arka plana
+   alınırsa (iOS'ta sekme atılabilir) hemen yazılır.                           */
+var _openT=null;
+function saveOpen(){ if(_openT) clearTimeout(_openT); _openT=setTimeout(saveOpenNow,700); }
+function saveOpenNow(){
+  if(_openT){ clearTimeout(_openT); _openT=null; }
+  try{
+    var list=OPEN.map(function(o){
+      var d=o.doc;
+      return {name:d.name,seq:d.seq,circular:d.circular,source:d.source,
+              features:d.features,hist:(d.hist||[]).slice(-60),noAuto:true};
+    });
+    var payload={a:ACTIVE,docs:list};
+    for(var tries=0;tries<=list.length;tries++){
+      try{ localStorage.setItem('plazmit:open',JSON.stringify(payload)); return; }
+      catch(e){
+        if(payload.docs.length<=1) break;
+        var cut=(payload.a>0)?0:payload.docs.length-1;   /* etkin olanı en sona bırak */
+        payload.docs.splice(cut,1);
+        if(cut===0) payload.a--;
+      }
+    }
+    try{ localStorage.removeItem('plazmit:open'); }catch(e2){}
+  }catch(e){}
+}
+document.addEventListener('visibilitychange',function(){
+  if(document.visibilityState==='hidden') saveOpenNow();
+});
+window.addEventListener('pagehide',saveOpenNow);
+function loadOpen(){
+  var raw;
+  try{ raw=localStorage.getItem('plazmit:open'); }catch(e){ return false; }
+  if(!raw) return false;
+  var o; try{ o=JSON.parse(raw); }catch(e){ return false; }
+  if(!o||!o.docs||!o.docs.length) return false;
+  OPEN=[]; ACTIVE=-1;
+  for(var i=0;i<o.docs.length;i++){
+    var d=o.docs[i];
+    if(!d||!d.seq||d.seq.length<10) continue;
+    d.len=d.seq.length; d.features=d.features||[];
+    for(var k=0;k<d.features.length;k++){ var f=d.features[k];
+      if(!f.qual)f.qual={}; if(!f.parts)f.parts=[[f.start,f.end]]; }
+    OPEN.push({doc:d, st:null});
   }
+  if(!OPEN.length) return false;
+  ACTIVE=Math.max(0,Math.min(OPEN.length-1,o.a||0));
+  P=OPEN[ACTIVE].doc;
+  selected=null; SEL=null; CARET=null; UNDO=[]; hits=[]; hitIdx=-1; syncUndo();
+  linView={c:P.len/2,n:P.len}; cirView={s:1,bp:1}; mapMode='circ';
+  renderAll(); setSelBar(); renderTabs();
+  return true;
+}
+function closeDoc(i,ev){
+  if(ev) ev.stopPropagation();
+  if(i<0||i>=OPEN.length) return;
+  OPEN.splice(i,1);
+  if(!OPEN.length){ ACTIVE=-1; renderTabs(); saveOpenNow(); return; }
+  var ni=Math.min(i,OPEN.length-1);
+  ACTIVE=-1; switchDoc(ni); saveOpenNow();
+}
+function renderTabs(){
+  var el=document.getElementById('tabsbar');
+  if(!el) return;
+  if(OPEN.length<2){ el.classList.remove('on'); el.innerHTML=''; return; }
+  var h='';
+  for(var i=0;i<OPEN.length;i++){
+    h+='<button class="mtab'+(i===ACTIVE?' on':'')+'" onclick="switchDoc('+i+')">'+
+       '<span>'+esc(trunc(OPEN[i].doc.name||T('adsız'),18))+'</span>'+
+       '<i onclick="closeDoc('+i+',event)">✕</i></button>';
+  }
+  el.innerHTML=h; el.classList.add('on');
+  var cur=el.querySelector('.mtab.on');
+  if(cur&&cur.scrollIntoView) try{ cur.scrollIntoView({inline:'center',block:'nearest'}); }catch(e){}
+}
 
-  if(letterLayer) s.push(letterLayer);
-  /* arama işaretleri */
-  for(var hh=0;hh<hits.length;hh++){
-    var ha=(hits[hh].s/L)*2*Math.PI;
-    var m1=pol(cx,cy,R+3/Z,ha),m2=pol(cx,cy,R+11/Z,ha);
-    s.push('<line x1="'+m1[0].toFixed(1)+'" y1="'+m1[1].toFixed(1)+'" x2="'+m2[0].toFixed(1)+'" y2="'+
-      m2[1].toFixed(1)+'" stroke="'+(hh===hitIdx?'#ff7043':'#ffd54f')+'" stroke-width="'+(2/Z)+'"/>');}
-  s.push('</g>');
-
-  if(labels.length){
-    /* etiket çıpalarını da aynı dönüşümden geçir ki zoom'da içerikle birlikte kaysınlar */
-    function tp(pt){ return [tx+cx+Z*(pt[0]-cx), ty+cy+Z*(pt[1]-cy)]; }
-    /* Yakınlaşınca etiketi kenara atmak yerine feature'ın EKRANDA GÖRÜNEN
-       kısmının ortasına, şeridin üstüne oturt. Yay örneklenip en uzun görünür
-       dizi bulunur; metin oraya, teğet açısıyla döndürülerek yazılır.          */
-    function arcMid(lb){
-      var N=56, pts=[], i, p;
-      for(i=0;i<=N;i++){
-        p=tp(pol(cx,cy,lb.rm,lb.a0+(lb.a1-lb.a0)*(i/N)));
-        pts.push({p:p, in:(p[0]>10&&p[0]<W-10&&p[1]>10&&p[1]<H-10)});
-      }
-      var bs=-1,bl=0,cs=-1,cl=0;
-      for(i=0;i<=N;i++){
-        if(pts[i].in){ if(cs<0){cs=i;cl=0;} cl++; if(cl>bl){bl=cl;bs=cs;} }
-        else cs=-1;
-      }
-      if(bs<0||bl<3) return null;
-      var len=0;
-      for(i=bs;i<bs+bl-1;i++){
-        var dx=pts[i+1].p[0]-pts[i].p[0], dy=pts[i+1].p[1]-pts[i].p[1];
-        len+=Math.sqrt(dx*dx+dy*dy);
-      }
-      var mid=bs+Math.floor(bl/2);
-      var i0=Math.max(bs,mid-1), i1=Math.min(bs+bl-1,mid+1);
-      var ang=Math.atan2(pts[i1].p[1]-pts[i0].p[1],pts[i1].p[0]-pts[i0].p[0])*180/Math.PI;
-      if(ang>90) ang-=180; else if(ang<-90) ang+=180;
-      return {x:pts[mid].p[0], y:pts[mid].p[1], len:len, ang:ang, th:lb.th*Z};
+function load(obj){
+  var ex=openIndexOf(obj);
+  if(ex>=0){ switchDoc(ex); return; }
+  if(ACTIVE>=0&&OPEN[ACTIVE]) OPEN[ACTIVE].st=docState();
+  P=obj; P.len=P.seq.length; P.features=P.features||[];
+  if(!P.features.length&&!P.noAuto){ P.features=autoAnnotate(P.seq,P.circular); P.autoAnnotated=true; }
+  for(var i=0;i<P.features.length;i++){ var f=P.features[i];
+    if(!f.qual)f.qual={}; if(!f.parts)f.parts=[[f.start,f.end]]; }
+  selected=null; SEL=null; CARET=null; UNDO=[]; hits=[]; hitIdx=-1; syncUndo(); P._uniq=undefined;
+  linView={c:P.len/2,n:P.len}; cirView={s:1,bp:1}; mapMode='circ';
+  if(!P.hist) P.hist=[];
+  if(!P.hist.length) hist(T('Açıldı'), (P.source||T('bilinmeyen kaynak'))+' · '+
+      num(P.len)+' bp · '+(P.circular?T('dairesel'):T('lineer'))+' · '+P.features.length+' feature');
+  if(OPEN.length>=8) OPEN.shift();
+  OPEN.push({doc:P, st:null}); ACTIVE=OPEN.length-1;
+  renderAll(); save(); closeSheet(); setSelBar(); renderTabs(); saveOpen();
+}
+function save(){
+  var rec={name:P.name,seq:P.seq,circular:P.circular,source:P.source,
+           features:P.features,hist:P.hist,noAuto:true};
+  try{ localStorage.setItem('plazmit:last', JSON.stringify(rec)); }catch(e){}
+  pushRecent(rec);
+  saveOpen();
+}
+/* ---- son açılan diziler (iPhone'da dosya seçmek zahmetli) ---- */
+var RECENT_MAX=8, RECENT_BYTES=2200000;
+function getRecent(){
+  try{ return JSON.parse(localStorage.getItem('plazmit:recent')||'[]'); }catch(e){ return []; }
+}
+function pushRecent(rec){
+  if(!rec||!rec.seq||rec.seq.length<10) return;
+  var list=getRecent(), i;
+  for(i=list.length-1;i>=0;i--)
+    if(list[i].name===rec.name&&list[i].seq.length===rec.seq.length) list.splice(i,1);
+  list.unshift({name:rec.name,seq:rec.seq,circular:rec.circular,source:rec.source,
+                features:rec.features,noAuto:true,at:Date.now()});
+  /* boyut sınırı: localStorage dolmasın */
+  var total=0;
+  for(i=0;i<list.length;i++){
+    total+=list[i].seq.length+JSON.stringify(list[i].features||[]).length;
+    if(i>=RECENT_MAX||total>RECENT_BYTES){ list=list.slice(0,i); break; }
+  }
+  try{ localStorage.setItem('plazmit:recent',JSON.stringify(list)); }
+  catch(e){ try{ localStorage.setItem('plazmit:recent',JSON.stringify(list.slice(0,3))); }catch(e2){} }
+}
+function openRecent(i){
+  var list=getRecent(); if(!list[i])return;
+  var r=list[i];
+  load({name:r.name,seq:r.seq,circular:r.circular,source:r.source,
+        features:r.features,noAuto:true});
+}
+function delRecent(i,ev){
+  if(ev) ev.stopPropagation();
+  var list=getRecent(); list.splice(i,1);
+  try{ localStorage.setItem('plazmit:recent',JSON.stringify(list)); }catch(e){}
+  showLoader();
+}
+function recentHTML(){
+  var list=getRecent();
+  if(!list.length) return '';
+  var h='<label class="fl">'+T('Son açılanlar')+'</label><div class="recents">';
+  for(var i=0;i<list.length;i++){
+    var r=list[i];
+    h+='<div class="rec" onclick="openRecent('+i+')">'+
+       '<div class="rn">'+esc(trunc(r.name||T('adsız'),30))+'</div>'+
+       '<div class="rm">'+num(r.seq.length)+' bp · '+T(r.circular?'dairesel':'lineer')+
+       ((r.features&&r.features.length)?' · '+r.features.length+' feature':'')+'</div>'+
+       '<button class="rx" onclick="delRecent('+i+',event)" aria-label="'+T('kaldır')+'">✕</button></div>';
+  }
+  return h+'</div>';
+}
+function readFile(file){
+  var fr=new FileReader();
+  fr.onerror=function(){sheetError(T('Dosya okunamadı.'));};
+  fr.onload=function(){
+    var buf=fr.result;
+    try{
+      var o=sniffAndParse(buf,file.name);
+      if(!o.name)o.name=file.name;
+      if(o.features&&o.features.length)o.noAuto=true;
+      load(o);
+    }catch(e){
+      sheetError(T('Dosya tanınamadı')+': '+esc(e.message)+
+        '<br><br>'+T('Desteklenen biçimler: GenBank (.gb/.gbk), FASTA, SnapGene (.dna) ve düz dizi metni.'));
     }
-    var inline={}, rest=[];
-    if(Z>=1.8){
-      for(var iq=0;iq<labels.length;iq++){
-        var li=labels[iq];
-        if(li.enz||li.a0===undefined) continue;
-        var v=arcMid(li);
-        if(!v) continue;
-        var fsz=Math.min(12,Math.max(10,v.th*0.6));
-        /* Telefonda dik yazı okunmaz: yalnızca teğet yataya yakınsa döndür,
-           değilse etiketi yatay bırak ve koyu konturla okunur kıl. */
-        var rot=(Math.abs(v.ang)<=32)?v.ang:0;
-        var need=li.txt.length*fsz*0.56;
-        if(v.len<need*0.75+8) continue;              /* sığmıyorsa çizgili etikete düş */
-        inline[iq]=1;
-        var onBand=(rot!==0&&v.th>=fsz*1.35);        /* yalnız dönük ve kalın şeritte içine yaz */
-        var ty2=v.y+fsz*0.35;
-        var g=(rot?'<g transform="rotate('+rot.toFixed(1)+','+v.x.toFixed(1)+','+v.y.toFixed(1)+')">':'<g>');
-        g+='<text class="farc" data-i="'+li.i+'" x="'+v.x.toFixed(1)+'" y="'+ty2.toFixed(1)+
-           '" font-size="'+fsz.toFixed(1)+'" text-anchor="middle" fill="'+
-           (onBand?labelInk(li.col):'#e8eef5')+'" font-weight="600"'+
-           (onBand?'':' stroke="#0d1117" stroke-width="2.6" stroke-linejoin="round" paint-order="stroke"')+
-           '>'+esc(li.txt)+'</text></g>';
-        s.push(g);
-      }
-      for(var jq=0;jq<labels.length;jq++) if(!inline[jq]) rest.push(labels[jq]);
-      labels=rest;
-    }
-    var vis2=[];
-    for(var vq=0;vq<labels.length;vq++){
-      var lv=labels[vq];
-      lv.anc=tp(pol(cx,cy,lv.r-5,lv.a));
-      if(lv.anc[0]>-30&&lv.anc[0]<W+30&&lv.anc[1]>-20&&lv.anc[1]<H+20) vis2.push(lv);}
-    labels=vis2;
-    labels.sort(function(x,y){return x.anc[1]-y.anc[1];});
-    if(labels.length>20)labels=labels.slice(0,20);
-    var left=[],right=[];
-    for(var q2=0;q2<labels.length;q2++){
-      var lb=labels[q2];
-      lb.y=lb.anc[1];
-      lb.side=(lb.anc[0]>=cx)?1:-1;
-      (lb.side===1?right:left).push(lb);}
-    function spread(arr){
-      arr.sort(function(a,b){return a.y-b.y;});
-      var min=13,k;
-      for(k=1;k<arr.length;k++) if(arr[k].y-arr[k-1].y<min)arr[k].y=arr[k-1].y+min;
-      for(k=arr.length-2;k>=0;k--) if(arr[k+1].y-arr[k].y<min)arr[k].y=arr[k+1].y-min;}
-    spread(left);spread(right);
-    for(var w2=0;w2<labels.length;w2++){
-      var l2=labels[w2],anchor=l2.anc;
-      var tx=l2.side===1?cx+R+26:cx-R-26, ta=l2.side===1?'start':'end';
-      var elbowX=l2.side===1?tx-7:tx+7;
-      s.push('<polyline points="'+anchor[0].toFixed(1)+','+anchor[1].toFixed(1)+' '+elbowX.toFixed(1)+','+
-        l2.y.toFixed(1)+' '+tx.toFixed(1)+','+l2.y.toFixed(1)+'" fill="none" stroke="'+l2.col+
-        '" stroke-width="0.9" opacity=".65"/>');
-      if(l2.enz)
-        s.push('<text x="'+tx.toFixed(1)+'" y="'+(l2.y+3.2).toFixed(1)+
-          '" fill="#8e9ba8" font-size="8.5" text-anchor="'+ta+
-          '" font-family="ui-monospace,Menlo,monospace">'+esc(l2.txt)+'</text>');
-      else
-        s.push('<text class="farc" data-i="'+l2.i+'" x="'+tx.toFixed(1)+'" y="'+(l2.y+3.4).toFixed(1)+
-          '" fill="#cfd8e0" font-size="9.5" text-anchor="'+ta+'">'+esc(l2.txt)+'</text>');}}
-  s.push('</svg>');
-  return '<div id="mapstage">'+s.join('')+'</div>'+
-    '<div class="ctrls"><button data-z="out">−</button><button data-z="in">+</button>'+
-    '<button data-z="reset">'+T('Tümü')+'</button>'+
-    (Z>6?'<button data-z="tolin">'+T('Bu bölgeyi lineer aç')+'</button>':'')+
-    '<span>'+(Z<10?Z.toFixed(1):Math.round(Z))+'×'+
-    (Z>1.02?' · '+num(cirView.bp)+T('. baz'):'')+
-    (arcPerBase>4.5?T(' · dizi seviyesi'):'')+
-    T(' · iki parmakla yakınlaştır, sürükleyerek gez')+'</span></div>';
+  };
+  fr.readAsArrayBuffer(file);
 }
